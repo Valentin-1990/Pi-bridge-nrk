@@ -841,6 +841,322 @@ async function save(outId, url, body) {
   catch (e) { out.textContent = "✗ " + e.message; out.classList.add("bad"); }
 }
 
+// ---------- Керування НРК: геймпад / клавіатура → WebSocket → Pi → MANUAL_CONTROL ----------
+const drVisible = () => !$("tab-drive").classList.contains("hidden") && !document.hidden;
+const DEF_MAP = { steer: { axis: 0, invert: false }, thr: { axis: 1, invert: true, mode: "center" }, rev: null, dead: null, hold: null, deadzone: 5, expo: 30 };
+const CID = Math.random().toString(36).slice(2) + Date.now().toString(36);   // id цієї вкладки: перепідключення без «перехопити?»
+const dr = { ws: null, want: false, ready: false, st: null, rtt: null, keys: new Set(), holdPrev: false, learn: null, rawT: 0, out: { s: 0, t: 0, d: false } };
+let gpMap = null, gpId = "";
+
+const pads = () => { try { return navigator.getGamepads ? [...navigator.getGamepads()].filter(Boolean) : []; } catch { return []; } };
+const curPad = () => { const p = pads(); return p.find((x) => x.id + "#" + x.index === $("gpSel").value) || p[0] || null; };
+function loadMap(pad) {
+  let m = {}; try { m = JSON.parse(localStorage.getItem("pibridge.pad." + pad.id) || "{}"); } catch {}
+  const d = structuredClone(DEF_MAP);
+  return { ...d, ...m, steer: { ...d.steer, ...m.steer }, thr: { ...d.thr, ...m.thr } };
+}
+const saveMap = () => { if (gpId) localStorage.setItem("pibridge.pad." + gpId, JSON.stringify(gpMap)); };
+const inActive = (pad, sp) => !sp ? false : sp.k === "b" ? !!pad.buttons[sp.i]?.pressed
+  : sp.up ? (pad.axes[sp.i] ?? 0) > sp.thr : (pad.axes[sp.i] ?? 0) < sp.thr;
+const inText = (sp) => !sp ? "не задано" : sp.k === "b" ? `кнопка ${sp.i}` : `вісь ${sp.i} ${sp.up ? ">" : "<"} ${sp.thr.toFixed(2)}`;
+function shape(v) {   // мертва зона + експонента, вхід і вихід -1..1
+  const dz = (gpMap?.deadzone ?? 5) / 100, e = (gpMap?.expo ?? 0) / 100, a = Math.abs(v);
+  if (a <= dz) return 0;
+  const x = Math.min(1, (a - dz) / (1 - dz));
+  return Math.sign(v) * ((1 - e) * x + e * x * x * x);
+}
+
+function padList() {
+  const p = pads(), sel = $("gpSel"), cur = sel.value;
+  sel.innerHTML = p.map((x) => `<option value="${esc(x.id + "#" + x.index)}">${esc(x.id)}</option>`).join("") || `<option value="">геймпад не знайдено</option>`;
+  if (p.some((x) => x.id + "#" + x.index === cur)) sel.value = cur;
+  padSelect();
+}
+function padSelect() {
+  const pad = curPad();
+  if (!pad) { gpMap = null; gpId = ""; return; }
+  if (pad.id !== gpId) { gpId = pad.id; gpMap = loadMap(pad); mapFill(pad); }
+}
+function mapFill(pad) {
+  const opts = pad.axes.map((_, i) => `<option value="${i}">вісь ${i}</option>`).join("");
+  document.querySelectorAll("#gpMap [data-g]").forEach((el) => {
+    const [a, b] = el.dataset.g.split("."), v = b ? gpMap[a][b] : gpMap[a];
+    if (el.tagName === "SELECT" && b === "axis") { el.innerHTML = opts; el.value = v; }
+    else if (el.type === "checkbox") el.checked = !!v; else el.value = v;
+  });
+  document.querySelectorAll("#gpMap [data-gin]").forEach((el) => el.value = inText(gpMap[el.dataset.gin]));
+}
+document.querySelectorAll("#gpMap [data-g]").forEach((el) => el.onchange = () => {
+  if (!gpMap) return;
+  const [a, b] = el.dataset.g.split(".");
+  const v = el.type === "checkbox" ? el.checked : el.type === "number" || b === "axis" ? +el.value : el.value;
+  if (b) gpMap[a][b] = v; else gpMap[a] = v;
+  saveMap();
+});
+document.querySelectorAll("#gpMap [data-clr]").forEach((b) => b.onclick = (e) => { e.preventDefault(); if (!gpMap) return; gpMap[b.dataset.clr] = null; saveMap(); mapFill(curPad()); });
+document.querySelectorAll("#gpMap [data-learn]").forEach((b) => b.onclick = (e) => {
+  e.preventDefault();
+  const pad = curPad(); if (!pad) { $("gpLearn").textContent = "Геймпад не знайдено: натисніть на ньому будь-яку кнопку."; return; }
+  document.querySelectorAll("#gpMap .learn").forEach((x) => x.classList.remove("on")); b.classList.add("on");
+  dr.learn = { what: b.dataset.learn, btn: b, axes: [...pad.axes], buttons: pad.buttons.map((x) => x.pressed), t0: Date.now() };
+  $("gpLearn").textContent = ["steer", "thr"].includes(b.dataset.learn) ? "Відхиліть потрібний стік до упору…" : "Натисніть кнопку або перемкніть тумблер…";
+});
+function learnStep(pad) {
+  const L = dr.learn; if (!L) return;
+  const done = (txt) => { L.btn.classList.remove("on"); dr.learn = null; $("gpLearn").textContent = txt; saveMap(); mapFill(pad); };
+  if (Date.now() - L.t0 > 8000) return done("Нічого не помічено. Спробуйте ще раз.");
+  let ai = -1, ad = 0.5;
+  pad.axes.forEach((v, i) => { const d = Math.abs(v - (L.axes[i] ?? 0)); if (d > ad) { ad = d; ai = i; } });
+  if (["steer", "thr"].includes(L.what)) { if (ai >= 0) { gpMap[L.what].axis = ai; done(`Вісь ${ai}.`); } return; }
+  const bi = pad.buttons.findIndex((x, i) => x.pressed && !L.buttons[i]);
+  if (bi >= 0) { gpMap[L.what] = { k: "b", i: bi }; return done(`Кнопка ${bi}.`); }
+  if (ai >= 0) { const b0 = L.axes[ai], v = pad.axes[ai]; gpMap[L.what] = { k: "a", i: ai, thr: +((b0 + v) / 2).toFixed(2), up: v > b0 }; done(`Вісь ${ai} (тумблер).`); }
+}
+
+// що надсилати: геймпад, а клавіатура має перевагу, поки затиснута
+function drInput() {
+  let s = 0, t = 0, d = false, hold = false;
+  const pad = curPad();
+  if (pad && gpMap) {
+    s = shape((pad.axes[gpMap.steer.axis] ?? 0) * (gpMap.steer.invert ? -1 : 1));
+    const raw = (pad.axes[gpMap.thr.axis] ?? 0) * (gpMap.thr.invert ? -1 : 1);
+    if (gpMap.thr.mode === "lever") { t = shape(Math.max(0, (raw + 1) / 2)); if (inActive(pad, gpMap.rev)) t = -t; }
+    else t = shape(raw);
+    d = gpMap.dead ? inActive(pad, gpMap.dead) : true;
+    hold = inActive(pad, gpMap.hold);
+  }
+  const k = dr.keys, fast = k.has("ShiftLeft") || k.has("ShiftRight");
+  if (k.size) {
+    const kt = (k.has("KeyW") || k.has("ArrowUp") ? 1 : 0) - (k.has("KeyS") || k.has("ArrowDown") ? 1 : 0);
+    const ks = (k.has("KeyD") || k.has("ArrowRight") ? 1 : 0) - (k.has("KeyA") || k.has("ArrowLeft") ? 1 : 0);
+    if (kt || ks || k.has("Space")) { t = kt * (fast ? 1 : 0.5); s = ks * 0.7; d = k.has("Space"); }
+    if (k.has("KeyH")) hold = true;
+  }
+  if (document.hidden) d = false;
+  return { s, t, d, hold };
+}
+function drTick() {
+  if ($("tab-drive").classList.contains("hidden") && !dr.want) return;
+  const pad = curPad();
+  if (pad) { if (pad.id !== gpId) padSelect(); learnStep(pad); }
+  const { s, t, d, hold } = drInput();
+  dr.out = { s, t, d };
+  if (hold && !dr.holdPrev) drCmd({ action: "mode", mode: "HOLD" });
+  dr.holdPrev = hold;
+  if (dr.ws && dr.ws.readyState === 1 && dr.ready) dr.ws.send(JSON.stringify({ s: +s.toFixed(3), t: +t.toFixed(3), d, ts: performance.now() }));
+  // індикатори
+  const bar = (el, v) => { const w = Math.abs(v) * 50; el.style.left = (v < 0 ? 50 - w : 50) + "%"; el.style.width = w + "%"; };
+  bar($("drSteerBar"), d ? s : 0); bar($("drThrBar"), d ? t : 0);
+  $("drSteerV").textContent = Math.round((d ? s : 0) * 100); $("drThrV").textContent = Math.round((d ? t : 0) * 100);
+  const lost = dr.want && !dr.ready;
+  $("drDead").className = "dead" + (lost ? " lost" : d && dr.ready ? " on" : "");
+  $("drDead").textContent = lost ? "НЕМАЄ З'ЄДНАННЯ З PI" : !dr.ready ? "КЕРУВАННЯ НЕ АКТИВНЕ" : d ? (gpMap?.dead || dr.keys.has("Space") ? "DEADMAN УТРИМАНО" : "БЕЗ DEADMAN — ЇДЕ ЗА СТІКОМ") : "DEADMAN ВІДПУЩЕНО — СТОП";
+  if (pad && performance.now() - dr.rawT > 100) {
+    dr.rawT = performance.now();
+    $("gpRaw").innerHTML = pad.axes.map((v, i) => `<span>вісь ${i}: ${v.toFixed(2)}</span>`).join("")
+      + pad.buttons.map((b, i) => `<span class="${b.pressed ? "on" : ""}">кн ${i}</span>`).join("");
+  }
+}
+setInterval(drTick, 50);
+window.addEventListener("gamepadconnected", padList);
+window.addEventListener("gamepaddisconnected", padList);
+$("gpSel").onchange = () => { gpId = ""; padSelect(); };
+const typing = (e) => ["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName);
+const DRKEYS = ["KeyW", "KeyA", "KeyS", "KeyD", "KeyH", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space", "ShiftLeft", "ShiftRight"];
+document.addEventListener("keydown", (e) => {
+  if (!dr.ready || typing(e) || !DRKEYS.includes(e.code)) return;
+  dr.keys.add(e.code); e.preventDefault();
+});
+document.addEventListener("keyup", (e) => dr.keys.delete(e.code));
+window.addEventListener("blur", () => dr.keys.clear());
+
+// з'єднання
+function drMsg(text, cls) { $("drMsg").className = "small " + (cls || "muted"); $("drMsg").textContent = text; }
+function drButtons() { $("drStart").classList.toggle("hidden", dr.want); $("drStop").classList.toggle("hidden", !dr.want); }
+function drConnect(takeover) {
+  dr.want = true; dr.ready = false; drButtons();
+  const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/drive/ws`);
+  dr.ws = ws;
+  ws.onopen = () => ws.send(JSON.stringify({ hello: 1, takeover: !!takeover, cid: CID }));
+  ws.onmessage = (e) => {
+    let m; try { m = JSON.parse(e.data); } catch { return; }
+    if (m.error) {
+      dr.want = false; dr.ready = false; drButtons(); drMsg(m.error, "bad");
+      if (m.busy && confirm(m.error + "\n\nПерехопити керування?")) drConnect(true);
+      return;
+    }
+    if (m.ok) { dr.ready = true; drMsg("Керування активне", "ok"); }
+    if (m.st) { dr.st = m.st; if (m.ts) dr.rtt = performance.now() - m.ts; drRender(); }
+  };
+  ws.onclose = () => {
+    if (dr.ws !== ws) return;
+    dr.ready = false;
+    if (dr.want) { drMsg("З'єднання з Pi втрачено, перепідключаюся…", "bad"); setTimeout(() => { if (dr.want && dr.ws === ws) drConnect(false); }, 1000); }
+    drButtons();
+  };
+}
+function drDisconnect() { dr.want = false; dr.ready = false; const ws = dr.ws; dr.ws = null; ws?.close(); drButtons(); drMsg("Керування завершено"); }
+$("drStart").onclick = () => { if (!cfg?.drive?.enabled) { drMsg("Спершу увімкніть керування з браузера в налаштуваннях нижче.", "bad"); return; } drConnect(false); };
+$("drStop").onclick = drDisconnect;
+
+async function drCmd(body) {
+  $("drCmdOut").className = "small muted"; $("drCmdOut").textContent = "Надсилаю…";
+  try {
+    const r = await api("POST", "/api/drive/command", body);
+    $("drCmdOut").className = "small " + (r.ok ? "ok" : "bad");
+    $("drCmdOut").textContent = `${body.mode || body.action.toUpperCase()}: ${r.result}` + (r.ok ? "" : ". Причину політник пише в повідомленнях (вкладка «Стан»).");
+  } catch (e) { $("drCmdOut").className = "small bad"; $("drCmdOut").textContent = e.message; }
+}
+$("drArm").onclick = () => { if (confirm("Озброїти НРК (ARM)?")) drCmd({ action: "arm" }); };
+$("drDisarm").onclick = () => drCmd({ action: "disarm" });
+document.querySelectorAll("#drModes [data-mode]").forEach((b) => b.onclick = () => drCmd({ action: "mode", mode: b.dataset.mode }));
+$("drMore").onchange = () => { const m = $("drMore").value; $("drMore").value = ""; if (m && confirm(`Увімкнути режим ${m}?`)) drCmd({ action: "mode", mode: m }); };
+
+function drRender() {
+  const st = dr.st; if (!st) return;
+  const v = st.vehicle, g = st.guard, tripped = g.tripped.length > 0;
+  const src = { browser: "вкладка «Керування»", qgc: "QGC" }[g.source] || "оператора ще не було";
+  dl($("drState"), [
+    ["З'єднання з Pi", dr.ready ? `є${dr.rtt != null ? ` · ${Math.round(dr.rtt)} мс` : ""}` : dr.want ? "немає" : "—", dr.ready ? (dr.rtt > 400 ? "warn" : "ok") : dr.want ? "bad" : ""],
+    ["Політник", v ? `SYSID ${st.target_sysid} · ${v.vehicle_type}` : "не на зв'язку", v ? "" : "bad"],
+    ["Режим", v ? v.mode : null, v?.mode === "HOLD" ? "warn" : ""],
+    ["Озброєно", v ? (v.armed ? "ТАК" : "ні") : null, v?.armed ? "warn" : ""],
+    ["Сторож зв'язку", !g.enabled ? "вимкнено" : tripped ? "HOLD через втрату зв'язку" : `${src}${g.link_age_s != null ? ` · ${g.link_age_s} с` : ""} / ${g.timeout_s} с`,
+      !g.enabled ? "warn" : tripped ? "bad" : "ok"],
+    ["Pi надсилає", st.output.active ? `кермо ${st.output.steer} · газ ${st.output.throttle}` : "нічого", st.output.active ? "" : "muted"],
+  ]);
+  document.querySelectorAll("#drModes [data-mode]").forEach((b) => b.classList.toggle("on", v?.mode === b.dataset.mode));
+  $("drOff").classList.toggle("hidden", !!st.enabled);
+  $("drEvents").textContent = (st.events || []).slice().reverse().map((e) => `${new Date(e.t * 1000).toLocaleTimeString()}  ${e.text}`).join("\n") || "—";
+}
+setInterval(async () => {   // поки керування не активне, стан беремо запитом
+  if (!drVisible() || dr.ready) return;
+  try { dr.st = await api("GET", "/api/drive"); drRender(); } catch {}
+}, 1000);
+
+// відео: основна камера + друга «вікно у вікні», повноекранний режим з панеллю стану поверх відео
+const drv = { mode: localStorage.getItem("pibridge.drmode") || "snap", corner: +(localStorage.getItem("pibridge.drcorner") || 3), snapOn: false, shown: {} };
+const CORNERS = ["tl", "tr", "bl", "br"];
+const drFs = () => $("drView").classList.contains("fs");
+function drCams() {
+  const cams = (cfg?.cameras.cameras || []).filter((c) => c.enabled);
+  const opt = cams.map((c) => `<option value="${esc(c.name)}">${esc(c.name)}</option>`).join("");
+  const fill = (sel, key, extra) => {
+    const cur = sel.value || localStorage.getItem(key) || "";
+    sel.innerHTML = extra + (opt || (extra ? "" : `<option value="">камер немає</option>`));
+    sel.value = cams.some((c) => c.name === cur) ? cur : extra ? "" : (cams[0]?.name || "");
+  };
+  fill($("drCam"), "pibridge.drcam", "");
+  fill($("drPipCam"), "pibridge.drpip", `<option value="">без другої камери</option>`);
+}
+function drSlot(box, name) {   // показати камеру name у вікні box (кадри або WebRTC)
+  const key = box.id, want = name ? `${drv.mode}:${name}` : "";
+  box.classList.toggle("hidden", box.id === "drPip" && !name);
+  if (drv.shown[key] === want) return;
+  drv.shown[key] = want;
+  box.querySelector("iframe")?.remove();
+  const img = box.querySelector(".snap"), msg = box.querySelector(".pmsg");
+  img.classList.add("hidden"); msg.textContent = name ? "" : "Камер не додано";
+  if (name && drv.mode === "live") {
+    const f = document.createElement("iframe"), wport = location.protocol === "https:" ? 8443 : cfg?.cameras.ports.webrtc || 8889;
+    f.src = `${location.protocol}//${location.hostname}:${wport}/${encodeURIComponent(name)}/`; f.allow = "autoplay";
+    box.insertBefore(f, box.querySelector(".pipclick"));
+  }
+}
+function drVideo() {
+  $("drSnap").classList.toggle("on", drv.mode === "snap"); $("drLive").classList.toggle("on", drv.mode === "live");
+  const pip = $("drPipCam").value && $("drPipCam").value !== $("drCam").value ? $("drPipCam").value : "";
+  drSlot($("drMain"), $("drCam").value); drSlot($("drPip"), pip);
+  CORNERS.forEach((c, i) => $("drPip").classList.toggle(c, i === drv.corner));
+  $("drSwap").disabled = !pip; $("drCorner").disabled = !pip;
+  if (drv.mode === "snap") drSnaps();
+}
+async function drSnaps() {
+  if (drv.snapOn) return; drv.snapOn = true;
+  try {
+    while (drVisible() && drv.mode === "snap") {
+      for (const box of [$("drMain"), $("drPip")]) {
+        const name = drv.shown[box.id]?.split(":").slice(1).join(":");
+        if (!name || box.classList.contains("hidden")) continue;
+        const img = box.querySelector(".snap"), msg = box.querySelector(".pmsg");
+        try {
+          const r = await fetch(`/api/cameras/${encodeURIComponent(name)}/snapshot`, { credentials: "same-origin" });
+          if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+          const url = URL.createObjectURL(await r.blob());
+          if (drv.shown[box.id] !== `snap:${name}`) { URL.revokeObjectURL(url); continue; }   // камеру вже змінили
+          if (img.src.startsWith("blob:")) URL.revokeObjectURL(img.src);
+          img.src = url; img.classList.remove("hidden"); msg.textContent = "";
+        } catch (e) { img.classList.add("hidden"); msg.textContent = e.message; }
+      }
+      await new Promise((r) => setTimeout(r, 400));
+    }
+  } finally { drv.snapOn = false; }
+}
+const drSave = () => { localStorage.setItem("pibridge.drcam", $("drCam").value); localStorage.setItem("pibridge.drpip", $("drPipCam").value);
+  localStorage.setItem("pibridge.drmode", drv.mode); localStorage.setItem("pibridge.drcorner", drv.corner); };
+$("drSnap").onclick = () => { drv.mode = "snap"; drSave(); drVideo(); };
+$("drLive").onclick = () => { drv.mode = "live"; drSave(); drVideo(); };
+$("drCam").onchange = $("drPipCam").onchange = () => { drSave(); drVideo(); };
+function drSwapCams() {
+  const a = $("drCam").value, b = $("drPipCam").value; if (!b) return;
+  $("drCam").value = b; $("drPipCam").value = a; drSave(); drVideo();
+}
+$("drSwap").onclick = drSwapCams;
+$("drPip").querySelector(".pipclick").onclick = drSwapCams;
+$("drCorner").onclick = () => { drv.corner = (drv.corner + 1) % 4; drSave(); drVideo(); };
+// весь екран: справжній fullscreen, а де браузер його для блоку не дає (iPhone) — на все вікно
+function drFullscreen(on) {
+  const v = $("drView");
+  if (on === undefined) on = !drFs();
+  v.classList.toggle("fs", on);
+  if (on && v.requestFullscreen && !document.fullscreenElement) v.requestFullscreen({ navigationUI: "hide" }).catch(() => {});
+  if (!on && document.fullscreenElement) document.exitFullscreen().catch(() => {});
+}
+document.addEventListener("fullscreenchange", () => { if (!document.fullscreenElement && drFs()) $("drView").classList.remove("fs"); });
+$("drFull").onclick = () => drFullscreen(); $("hudExit").onclick = () => drFullscreen(false);
+$("drMain").ondblclick = () => drFullscreen();
+document.addEventListener("keydown", (e) => {
+  if ($("tab-drive").classList.contains("hidden") || typing(e)) return;
+  if (e.code === "KeyF") { e.preventDefault(); drFullscreen(); }
+  else if (e.code === "Escape" && drFs()) drFullscreen(false);
+});
+function drHud() {   // панель стану поверх відео (видно на весь екран)
+  const st = dr.st, v = st?.vehicle, g = st?.guard, o = dr.out;
+  const lost = dr.want && !dr.ready, tripped = g?.tripped?.length > 0;
+  const item = (t, cls) => `<span class="${cls || ""}">${esc(t)}</span>`;
+  $("hudTop").innerHTML = [
+    item(v ? v.mode : "політник не на зв'язку", v?.mode === "HOLD" ? "warn" : v ? "" : "bad"),
+    v ? item(v.armed ? "ARMED" : "disarmed", v.armed ? "warn" : "muted") : "",
+    item(lost ? "Pi: немає зв'язку" : dr.ready ? `Pi: ${dr.rtt != null ? Math.round(dr.rtt) + " мс" : "є"}` : "керування не активне", lost ? "bad" : dr.ready ? (dr.rtt > 400 ? "warn" : "ok") : "muted"),
+    tripped ? item("HOLD: зв'язок втрачався", "bad") : "",
+  ].join("");
+  const d = o.d && dr.ready;
+  $("hudBot").innerHTML = item(lost ? "НЕМАЄ З'ЄДНАННЯ" : !dr.ready ? "НЕ АКТИВНЕ" : d ? "DEADMAN ✓" : "СТОП", lost ? "bad" : d ? "ok" : "muted")
+    + item(`кермо ${Math.round((d ? o.s : 0) * 100)}  газ ${Math.round((d ? o.t : 0) * 100)}`);
+}
+setInterval(() => { if (drFs()) drHud(); }, 100);
+
+// налаштування
+function drCfgFill() {
+  const d = cfg.drive;
+  $("dvEnabled").checked = d.enabled; $("dvGcs").value = d.gcs_sysid; $("dvTarget").value = d.target_sysid;
+  $("dvThr").value = d.max_throttle_pct; $("dvSteer").value = d.max_steer_pct;
+  $("dvGuard").checked = d.guard_enabled; $("dvTo").value = d.guard_timeout_s; $("dvToQgc").value = d.guard_qgc_timeout_s;
+}
+$("dvSave").onclick = () => save("dvOut", "/api/config/drive", {
+  enabled: $("dvEnabled").checked, gcs_sysid: +$("dvGcs").value, target_sysid: +$("dvTarget").value,
+  max_throttle_pct: +$("dvThr").value, max_steer_pct: +$("dvSteer").value,
+  guard_enabled: $("dvGuard").checked, guard_timeout_s: +$("dvTo").value, guard_qgc_timeout_s: +$("dvToQgc").value,
+}).then(async () => { cfg = await api("GET", "/api/config"); drCfgFill(); });
+
+document.querySelector('#tabs [data-tab="drive"]').addEventListener("click", () => {
+  drCams(); padList(); drVideo();
+  const hint = !navigator.getGamepads ? "Цей браузер не дає доступу до геймпада." : !window.isSecureContext
+    ? "Якщо геймпад не з'являється: браузер може давати до нього доступ лише на HTTPS. Відкрийте HTTPS-адресу Pi (вкладка Tailscale → «HTTPS-адреса»)." : "";
+  $("gpHint").textContent = hint; $("gpHint").classList.toggle("hidden", !hint);
+});
+document.addEventListener("visibilitychange", () => { if (drVisible() && drv.mode === "snap") drSnaps(); });
+
 async function loadConfig() {
   cfg = await api("GET", "/api/config");
   const m = cfg.mavlink;
@@ -850,6 +1166,7 @@ async function loadConfig() {
   $("camList").innerHTML = ""; cfg.cameras.cameras.forEach(camCard);
   showPorts(cfg.cameras.ports);
   $("ckKey").value = cfg.control_key || "";
+  drCfgFill();
   $("alRows").innerHTML = ""; cfg.network.aliases.forEach(alRow); alEmpty();
   loadInterfaces().catch(() => {});
   const t = cfg.tailscale;

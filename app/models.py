@@ -203,6 +203,18 @@ class AudioSettings(BaseModel):
     talk_from_lan: bool = False      # те саме з локальних мереж (10/8, 172.16/12, 192.168/16)
 
 
+class DriveSettings(BaseModel):
+    """Керування НРК з браузера (геймпад → MANUAL_CONTROL) і сторож зв'язку з оператором."""
+    enabled: bool = False                            # приймати керування з вкладки «Керування»
+    gcs_sysid: int = Field(255, ge=1, le=255)        # = SYSID_MYGCS / MAV_GCS_SYSID політника, інакше він ігнорує керування
+    target_sysid: int = Field(0, ge=0, le=255)       # 0 — політник, що на зв'язку
+    max_throttle_pct: int = Field(100, ge=5, le=100)
+    max_steer_pct: int = Field(100, ge=5, le=100)
+    guard_enabled: bool = False                      # HOLD, якщо оператор пропав
+    guard_timeout_s: float = Field(1.5, ge=0.5, le=30)       # без команд з вкладки «Керування»
+    guard_qgc_timeout_s: float = Field(2.5, ge=1.5, le=30)   # лише QGC: heartbeat 1 раз на секунду
+
+
 class BmsSettings(BaseModel):
     """BMS по Bluetooth → BATTERY_STATUS у MAVLink (видно в QGC)."""
     enabled: bool = False
@@ -264,6 +276,7 @@ class Settings(BaseModel):
     network: NetworkSettings = Field(default_factory=NetworkSettings)
     audio: AudioSettings = Field(default_factory=AudioSettings)
     bms: BmsSettings = Field(default_factory=BmsSettings)
+    drive: DriveSettings = Field(default_factory=DriveSettings)
     password_hash: str = ""
     control_key: str = ""   # ключ для QGC: керування камерами без входу у веб-інтерфейс
     telemetry_port: Optional[int] = 14555

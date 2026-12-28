@@ -7,9 +7,9 @@ from fastapi.staticfiles import StaticFiles
 
 import os
 
-from . import audio, auth, bms, camctl, config, network, services, tailscale, video, wifi
+from . import audio, auth, bms, camctl, config, drive, network, services, tailscale, video, wifi
 from .generators import MIC_PATH, TALK_PATH
-from .models import (AudioSettings, BmsSettings, CameraControl, CameraSettings, Login, MavlinkSettings, NetworkSettings, PasswordChange,
+from .models import (AudioSettings, BmsSettings, CameraControl, CameraSettings, DriveSettings, Login, MavlinkSettings, NetworkSettings, PasswordChange,
                      TailscaleLogin, TailscaleSettings, WifiAdd, WifiPriority, WifiRadio)
 from .scanner import ScanJob
 from .telemetry import Telemetry
@@ -19,6 +19,7 @@ STATIC = Path(__file__).resolve().parent.parent / "static"
 telemetry = Telemetry(config.load().telemetry_port or 14555)
 scan_job = ScanJob()
 bms_worker = bms.BmsWorker(lambda: config.load().bms, telemetry)
+driver = drive.Drive(lambda: config.load().drive, telemetry)
 wifi_mgr = wifi.Wifi(lambda: next((i["name"] for i in network.interfaces() if i["kind"] == "wifi"), None))
 authed = [Depends(auth.require_auth)]
 controller = [Depends(auth.require_auth_or_key)]
@@ -84,6 +85,7 @@ def status():
         "system": services.system_info(),
         "default_password": not s.password_hash,
         "bms": bms_worker.snapshot() | {"scan": None} if s.bms.enabled else None,
+        "drive": driver.snapshot() if s.drive.enabled or s.drive.guard_enabled else None,
         "dry_run": config.DRY_RUN,
     }
 
@@ -103,7 +105,7 @@ def get_config():
     s = config.load()
     return {"mavlink": s.mavlink.model_dump(), "cameras": s.cameras.model_dump(),
             "tailscale": s.tailscale.model_dump(), "network": s.network.model_dump(), "audio": s.audio.model_dump(),
-            "bms": s.bms.model_dump(), "control_key": s.control_key}
+            "bms": s.bms.model_dump(), "drive": s.drive.model_dump(), "control_key": s.control_key}
 
 
 @app.post("/api/control-key", dependencies=authed)
@@ -291,6 +293,73 @@ async def audio_talk(ws: WebSocket):
                 await ws.close()
             except Exception:
                 pass
+
+
+# ---------------- керування НРК з браузера + сторож зв'язку ----------------
+@app.get("/api/drive", dependencies=authed)
+def drive_state():
+    return driver.snapshot()
+
+
+@app.put("/api/config/drive", dependencies=authed)
+def put_drive(body: DriveSettings):
+    s = config.load(); s.drive = body; config.save(s)
+    driver.reload()
+    return {"ok": True, "output": "Збережено."}
+
+
+@app.post("/api/drive/command", dependencies=authed)
+async def drive_command(body: dict):
+    action, mode = body.get("action"), body.get("mode")
+    if not config.load().drive.enabled:
+        raise HTTPException(409, "Керування з браузера вимкнене в налаштуваннях")
+    try:
+        return await asyncio.to_thread(driver.command, str(action), mode if isinstance(mode, str) else None)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
+
+
+@app.websocket("/api/drive/ws")
+async def drive_ws(ws: WebSocket):
+    """Керування з геймпада. Перше повідомлення {"hello": 1, "takeover": bool};
+    далі 20 разів на секунду {"s": кермо -1..1, "t": газ -1..1, "d": deadman, "ts": час браузера, мс}.
+    У відповідь ~5 разів на секунду стан апарата і сторожа, з ts для заміру затримки."""
+    if not auth.ws_allowed(ws):
+        await ws.close(code=4401)
+        return
+    await ws.accept()
+    if not config.load().drive.enabled:
+        await ws.send_json({"error": "Керування з браузера вимкнене в налаштуваннях"}); await ws.close(); return
+    try:
+        hello = await asyncio.wait_for(ws.receive_json(), 5)
+    except Exception:
+        await ws.close(); return
+    addr = ws.headers.get("x-forwarded-for", "").split(",")[0].strip() or (ws.client.host if ws.client else "?")
+    sid, err = driver.connect(addr, bool(hello.get("takeover")), str(hello.get("cid") or "")[:64])
+    if err:
+        await ws.send_json({"error": err, "busy": True}); await ws.close(); return
+    await ws.send_json({"ok": True})
+    last = 0.0
+    try:
+        while True:
+            m = await ws.receive_json()
+            if not driver.update(sid, m.get("s"), m.get("t"), m.get("d")):
+                await ws.send_json({"error": "Керування перехопив інший оператор", "kicked": True})
+                break
+            now = asyncio.get_running_loop().time()
+            if now - last >= 0.2:
+                last = now
+                await ws.send_json({"st": driver.snapshot(), "ts": m.get("ts")})
+    except (WebSocketDisconnect, ConnectionError, ValueError, KeyError, TypeError):
+        pass
+    finally:
+        driver.disconnect(sid)
+        try:
+            await ws.close()
+        except Exception:
+            pass
 
 
 # ---------------- BMS (Bluetooth) → MAVLink ----------------

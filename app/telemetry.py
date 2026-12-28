@@ -12,6 +12,7 @@ class Telemetry:
     def __init__(self, port: int):
         self.port = port
         self.vehicles: dict[int, dict] = {}
+        self.gcs_seen: dict[int, float] = {}   # SYSID наземної станції (QGC тощо) → час останнього HEARTBEAT
         self._lock = threading.Lock()
         self._conn = None
         threading.Thread(target=self._loop, daemon=True, name="telemetry").start()
@@ -36,6 +37,21 @@ class Telemetry:
         with self._lock:
             live = [s for s, v in self.vehicles.items() if now - v["last_hb"] < 5]
         return min(live) if live else None
+
+    def live_vehicles(self, max_age: float = 5) -> list[dict]:
+        now = time.time()
+        with self._lock:
+            return [dict(v) for v in self.vehicles.values() if now - v["last_hb"] < max_age]
+
+    def vehicle(self, sysid: int) -> dict | None:
+        with self._lock:
+            v = self.vehicles.get(sysid)
+            return dict(v) if v else None
+
+    def gcs_last(self) -> float:
+        """Коли востаннє було чути будь-яку наземну станцію (0 — ніколи)."""
+        with self._lock:
+            return max(self.gcs_seen.values(), default=0.0)
 
     def send(self, frame: bytes) -> bool:
         """Кадр MAVLink у mavlink-router (той самий локальний вихід, з якого читаємо): звідти — до НС і політника."""
@@ -69,13 +85,15 @@ class Telemetry:
         sysid = msg.get_srcSystem()
         if t == "HEARTBEAT":
             # лише автопілот (компонент 1), а не камери/гімбали/НС
-            if (msg.type == mavutil.mavlink.MAV_TYPE_GCS
-                    or msg.autopilot == mavutil.mavlink.MAV_AUTOPILOT_INVALID):
+            if msg.type == mavutil.mavlink.MAV_TYPE_GCS:
+                self.gcs_seen[sysid] = time.time()
+                return
+            if msg.autopilot == mavutil.mavlink.MAV_AUTOPILOT_INVALID:
                 return
             v = self._v(sysid)
             v.update(last_hb=time.time(),
                      armed=bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED),
-                     mode=mavutil.mode_string_v10(msg),
+                     mode=mavutil.mode_string_v10(msg), custom_mode=msg.custom_mode, mav_type=msg.type,
                      vehicle_type=mavutil.mavlink.enums["MAV_TYPE"][msg.type].name.replace("MAV_TYPE_", ""),
                      autopilot=mavutil.mavlink.enums["MAV_AUTOPILOT"][msg.autopilot].name.replace("MAV_AUTOPILOT_", ""))
             return
@@ -91,6 +109,8 @@ class Telemetry:
             v.update(lat=msg.lat / 1e7, lon=msg.lon / 1e7, alt_rel_m=round(msg.relative_alt / 1000, 1))
         elif t == "VFR_HUD":
             v.update(groundspeed=round(msg.groundspeed, 1), heading=msg.heading)
+        elif t == "COMMAND_ACK":
+            v.setdefault("acks", {})[msg.command] = {"result": msg.result, "t": time.time()}
         elif t == "STATUSTEXT":
             log = v.setdefault("messages", [])
             log.append({"t": time.time(), "sev": msg.severity, "text": msg.text})

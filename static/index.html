@@ -22,6 +22,7 @@
   <div class="brand">Pi Bridge <span id="dry" class="tag warn hidden">DRY-RUN</span></div>
   <nav id="tabs">
     <button data-tab="status" class="active">Стан</button>
+    <button data-tab="drive">Керування</button>
     <button data-tab="mavlink">MAVLink</button>
     <button data-tab="cameras">Камери</button>
     <button data-tab="audio">Звук</button>
@@ -43,6 +44,102 @@
       <div class="card"><h3>Raspberry Pi</h3><dl id="stSys"></dl></div>
       <div class="card"><h3>Служби</h3><dl id="stSvc"></dl></div>
       <div class="card hidden" id="stBmsCard"><h3>Батарея (BMS)</h3><dl id="stBms"></dl></div>
+    </div>
+  </section>
+
+  <!-- КЕРУВАННЯ -->
+  <section id="tab-drive" class="hidden">
+    <div id="drOff" class="banner hidden">Керування з браузера вимкнене. Увімкніть його в налаштуваннях унизу вкладки.</div>
+    <div class="drive">
+      <div>
+        <div class="row wrap" style="margin-bottom:8px">
+          <select id="drCam" style="width:auto" title="Основна камера"></select>
+          <select id="drPipCam" style="width:auto" title="Друга камера: вікно у вікні"></select>
+          <button class="ghost" id="drSwap" title="Поміняти камери місцями">⇄</button>
+          <button class="ghost" id="drCorner" title="Перенести вікно в інший кут">↘</button>
+          <button class="ghost seg on" id="drSnap">Кадри</button>
+          <button class="ghost seg" id="drLive">Живе відео (WebRTC)</button>
+          <button class="ghost" id="drFull" title="На весь екран (F, подвійний клік по відео)">⛶ На весь екран</button>
+        </div>
+        <div class="drview" id="drView">
+          <div class="preview" id="drMain"><img class="snap hidden" alt=""><div class="pmsg"></div></div>
+          <div class="preview drpip br hidden" id="drPip"><img class="snap hidden" alt=""><div class="pmsg"></div>
+            <div class="pipclick" title="Натисніть, щоб поміняти камери місцями"></div></div>
+          <div class="hud hudtop" id="hudTop"></div>
+          <div class="hud hudbot" id="hudBot"></div>
+          <button class="ghost hudexit" id="hudExit" title="Вийти з повноекранного режиму (Esc)">✕</button>
+        </div>
+      </div>
+      <div class="card drpanel">
+        <div class="row"><button id="drStart">Почати керування</button><button class="ghost hidden" id="drStop">Завершити</button></div>
+        <div id="drMsg" class="small"></div>
+        <dl id="drState"></dl>
+        <div class="row wrap">
+          <button class="ghost" id="drArm">ARM</button><button class="ghost" id="drDisarm">DISARM</button>
+        </div>
+        <div class="row wrap" id="drModes">
+          <button class="ghost seg" data-mode="MANUAL">MANUAL</button>
+          <button class="ghost seg" data-mode="HOLD">HOLD</button>
+          <select id="drMore" style="width:auto"><option value="">інший режим…</option>
+            <option>ACRO</option><option>STEERING</option><option>LOITER</option><option>RTL</option><option>SMART_RTL</option><option>AUTO</option><option>GUIDED</option></select>
+        </div>
+        <div id="drCmdOut" class="small muted"></div>
+        <div class="dead" id="drDead">DEADMAN ВІДПУЩЕНО</div>
+        <div class="bars">
+          <span>Кермо</span><div class="bar"><i id="drSteerBar"></i></div><b id="drSteerV">0</b>
+          <span>Газ</span><div class="bar"><i id="drThrBar"></i></div><b id="drThrV">0</b>
+        </div>
+        <p class="muted small">Клавіатура: <code>W</code>/<code>S</code> газ, <code>A</code>/<code>D</code> кермо, утримуйте <code>Пробіл</code> як deadman,
+          <code>H</code> — HOLD. Якщо вкладку сховати, НРК зупиняється.</p>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Геймпад / пульт</h3>
+      <p id="gpHint" class="warnTxt hidden"></p>
+      <div class="row" style="margin-bottom:8px"><select id="gpSel"></select></div>
+      <div id="gpRaw" class="gpraw muted small">Під'єднайте геймпад або пульт по USB і натисніть на ньому будь-яку кнопку.</div>
+      <div class="form" id="gpMap">
+        <label>Кермо: вісь <div class="row"><select data-g="steer.axis"></select><button class="ghost learn" data-learn="steer">Визначити</button></div></label>
+        <label class="chk"><input type="checkbox" data-g="steer.invert"> Інвертувати кермо</label>
+        <label>Газ: вісь <div class="row"><select data-g="thr.axis"></select><button class="ghost learn" data-learn="thr">Визначити</button></div></label>
+        <label class="chk"><input type="checkbox" data-g="thr.invert"> Інвертувати газ</label>
+        <label>Стік газу
+          <select data-g="thr.mode"><option value="center">з центруванням: центр = стоп, униз = назад</option>
+            <option value="lever">без центрування (як у RC-пульта): низ = стоп, лише вперед</option></select></label>
+        <label>Задній хід (для стіка без центрування) <div class="row"><input readonly data-gin="rev"><button class="ghost learn" data-learn="rev">Визначити</button><button class="ghost clr" data-clr="rev">✕</button></div></label>
+        <label>Deadman: їде, лише поки утримано <div class="row"><input readonly data-gin="dead"><button class="ghost learn" data-learn="dead">Визначити</button><button class="ghost clr" data-clr="dead">✕</button></div></label>
+        <label>Кнопка HOLD <div class="row"><input readonly data-gin="hold"><button class="ghost learn" data-learn="hold">Визначити</button><button class="ghost clr" data-clr="hold">✕</button></div></label>
+        <label>Мертва зона, % <input type="number" min="0" max="40" data-g="deadzone"></label>
+        <label>Експонента, % (м'якше біля центру) <input type="number" min="0" max="100" data-g="expo"></label>
+      </div>
+      <p id="gpLearn" class="small warnTxt"></p>
+      <p class="muted small">Налаштування геймпада зберігаються в цьому браузері, окремо для кожного пристрою.</p>
+    </div>
+
+    <div class="card">
+      <h3>Налаштування керування і сторожа зв'язку</h3>
+      <div class="form">
+        <label class="chk"><input type="checkbox" id="dvEnabled"> Керування з браузера (MANUAL_CONTROL)</label>
+        <label>SYSID наземної станції (= SYSID_MYGCS / MAV_GCS_SYSID політника) <input type="number" min="1" max="255" id="dvGcs"></label>
+        <label>SYSID політника (0 — той, що на зв'язку) <input type="number" min="0" max="255" id="dvTarget"></label>
+        <label>Обмеження газу, % <input type="number" min="5" max="100" id="dvThr"></label>
+        <label>Обмеження керма, % <input type="number" min="5" max="100" id="dvSteer"></label>
+      </div>
+      <div class="form" style="margin-top:12px">
+        <label class="chk"><input type="checkbox" id="dvGuard"> Сторож зв'язку: HOLD, якщо оператор пропав (лише коли НРК озброєний)</label>
+        <label>Таймаут під час керування з браузера, с <input type="number" min="0.5" max="30" step="0.1" id="dvTo"></label>
+        <label>Таймаут, коли на зв'язку лише QGC, с <input type="number" min="1.5" max="30" step="0.1" id="dvToQgc"></label>
+      </div>
+      <p class="muted small">QGC шле heartbeat раз на секунду, тому для нього таймаут не може бути коротшим за 1.5 с, а через затримки Starlink краще 2.5 с.
+        Коли зв'язок повертається, НРК лишається в HOLD: увімкніть потрібний режим самі.</p>
+      <button id="dvSave">Зберегти</button>
+      <pre id="dvOut" class="log small hidden"></pre>
+    </div>
+
+    <div class="card">
+      <h3>Журнал керування</h3>
+      <pre id="drEvents" class="log small">—</pre>
     </div>
   </section>
 
