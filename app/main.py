@@ -7,9 +7,9 @@ from fastapi.staticfiles import StaticFiles
 
 import os
 
-from . import audio, auth, bms, camctl, config, drive, network, services, tailscale, video, wifi
+from . import audio, auth, bms, camctl, config, drive, starlink, network, services, tailscale, video, wifi
 from .generators import MIC_PATH, TALK_PATH
-from .models import (AudioSettings, BmsSettings, CameraControl, CameraSettings, DriveSettings, Login, MavlinkSettings, NetworkSettings, PasswordChange,
+from .models import (AudioSettings, BmsSettings, CameraControl, CameraSettings, DriveSettings, StarlinkSettings, Login, MavlinkSettings, NetworkSettings, PasswordChange,
                      TailscaleLogin, TailscaleSettings, WifiAdd, WifiPriority, WifiRadio)
 from .scanner import ScanJob
 from .telemetry import Telemetry
@@ -20,6 +20,7 @@ telemetry = Telemetry(config.load().telemetry_port or 14555)
 scan_job = ScanJob()
 bms_worker = bms.BmsWorker(lambda: config.load().bms, telemetry)
 driver = drive.Drive(lambda: config.load().drive, telemetry)
+dish = starlink.Starlink(lambda: config.load().starlink, telemetry)
 wifi_mgr = wifi.Wifi(lambda: next((i["name"] for i in network.interfaces() if i["kind"] == "wifi"), None))
 authed = [Depends(auth.require_auth)]
 controller = [Depends(auth.require_auth_or_key)]
@@ -86,6 +87,7 @@ def status():
         "default_password": not s.password_hash,
         "bms": bms_worker.snapshot() | {"scan": None} if s.bms.enabled else None,
         "drive": driver.snapshot() if s.drive.enabled or s.drive.guard_enabled else None,
+        "starlink": dish.brief(),
         "dry_run": config.DRY_RUN,
     }
 
@@ -105,7 +107,7 @@ def get_config():
     s = config.load()
     return {"mavlink": s.mavlink.model_dump(), "cameras": s.cameras.model_dump(),
             "tailscale": s.tailscale.model_dump(), "network": s.network.model_dump(), "audio": s.audio.model_dump(),
-            "bms": s.bms.model_dump(), "drive": s.drive.model_dump(), "control_key": s.control_key}
+            "bms": s.bms.model_dump(), "drive": s.drive.model_dump(), "starlink": s.starlink.model_dump(), "control_key": s.control_key}
 
 
 @app.post("/api/control-key", dependencies=authed)
@@ -298,7 +300,7 @@ async def audio_talk(ws: WebSocket):
 # ---------------- керування НРК з браузера + сторож зв'язку ----------------
 @app.get("/api/drive", dependencies=authed)
 def drive_state():
-    return driver.snapshot()
+    return driver.snapshot() | {"starlink": dish.brief()}
 
 
 @app.put("/api/config/drive", dependencies=authed)
@@ -351,7 +353,7 @@ async def drive_ws(ws: WebSocket):
             now = asyncio.get_running_loop().time()
             if now - last >= 0.2:
                 last = now
-                await ws.send_json({"st": driver.snapshot(), "ts": m.get("ts")})
+                await ws.send_json({"st": driver.snapshot() | {"starlink": dish.brief()}, "ts": m.get("ts")})
     except (WebSocketDisconnect, ConnectionError, ValueError, KeyError, TypeError):
         pass
     finally:
@@ -360,6 +362,19 @@ async def drive_ws(ws: WebSocket):
             await ws.close()
         except Exception:
             pass
+
+
+# ---------------- Starlink ----------------
+@app.get("/api/starlink", dependencies=authed)
+def starlink_state():
+    return dish.snapshot()
+
+
+@app.put("/api/config/starlink", dependencies=authed)
+def put_starlink(body: StarlinkSettings):
+    s = config.load(); s.starlink = body; config.save(s)
+    dish.reconnect()
+    return {"ok": True, "output": "Збережено." + (" Pi підключиться до тарілки за кілька секунд." if body.enabled else "")}
 
 
 # ---------------- BMS (Bluetooth) → MAVLink ----------------

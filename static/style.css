@@ -74,3 +74,11 @@ button.learn.on{background:var(--warn);border-color:var(--warn);color:#000}
 .hud span.ok{color:var(--ok)} .hud span.warn{color:var(--warn)} .hud span.bad{color:#fff;background:rgba(239,68,68,.85)} .hud span.muted{color:var(--muted)}
 .drview.fs .hudexit{display:block;position:absolute;top:10px;right:10px;z-index:5;background:rgba(0,0,0,.6);font-size:18px;padding:4px 12px}
 .drview.fs .drpip.tr{top:56px}
+.slchart{position:relative;margin-bottom:10px} .slchart svg{width:100%;display:block}
+.slchart .grid line{stroke:var(--line);stroke-width:1} .slchart text{fill:var(--muted);font-size:11px}
+.slchart .lat{fill:none;stroke:var(--acc);stroke-width:2;stroke-linejoin:round} .slchart .drop{fill:var(--warn)} .slchart .obs{fill:rgba(239,68,68,.22)}
+.slchart .cross{stroke:var(--muted);stroke-width:1;stroke-dasharray:3 3}
+.sllegend{margin-left:10px} .sllegend i{display:inline-block;width:12px;height:10px;background:rgba(239,68,68,.35);vertical-align:-1px;margin-right:4px}
+.sltip{position:absolute;pointer-events:none;background:#0b0f13;border:1px solid var(--line);border-radius:6px;padding:6px 9px;font-size:12px;z-index:3;white-space:nowrap}
+.sltable{max-height:220px;overflow:auto;margin-top:6px} .sltable table{border-collapse:collapse;font-variant-numeric:tabular-nums} .sltable td,.sltable th{padding:2px 10px;text-align:right}
+.alertrow{display:flex;gap:8px;align-items:center;margin:4px 0} .alertrow b{color:var(--warn)}

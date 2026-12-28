@@ -96,6 +96,8 @@ async function refresh() {
   ]);
   dl($("stSvc"), Object.entries(st.services).map(([k, x]) => [k, x, x === "active" ? "ok" : x === "dry-run" ? "warn" : "bad"]));
   $("stBmsCard").classList.toggle("hidden", !st.bms);
+  $("stSlCard").classList.toggle("hidden", !st.starlink);
+  if (st.starlink) { const [t, c] = slBriefText(st.starlink); dl($("stSl"), [["Starlink", t, c], ...(st.starlink.alerts || []).map((a) => ["⚠", a, "warn"])]); }
   if (st.bms) dl($("stBms"), [["BMS", st.bms.state_text + (st.bms.error ? ` · ${st.bms.error}` : ""), st.bms.state === "connected" && st.bms.fresh ? "ok" : "bad"],
     ...(st.bms.data ? bmsRows(st.bms) : [])]);
   if (!$("tab-vpn").classList.contains("hidden")) loadTailscale();
@@ -1023,6 +1025,7 @@ function drRender() {
     ["Озброєно", v ? (v.armed ? "ТАК" : "ні") : null, v?.armed ? "warn" : ""],
     ["Сторож зв'язку", !g.enabled ? "вимкнено" : tripped ? "HOLD через втрату зв'язку" : `${src}${g.link_age_s != null ? ` · ${g.link_age_s} с` : ""} / ${g.timeout_s} с`,
       !g.enabled ? "warn" : tripped ? "bad" : "ok"],
+    ["Starlink", ...(slBriefText(st.starlink) || ["—", "muted"])],
     ["Pi надсилає", st.output.active ? `кермо ${st.output.steer} · газ ${st.output.throttle}` : "нічого", st.output.active ? "" : "muted"],
   ]);
   document.querySelectorAll("#drModes [data-mode]").forEach((b) => b.classList.toggle("on", v?.mode === b.dataset.mode));
@@ -1129,6 +1132,7 @@ function drHud() {   // панель стану поверх відео (вид�
     v ? item(v.armed ? "ARMED" : "disarmed", v.armed ? "warn" : "muted") : "",
     item(lost ? "Pi: немає зв'язку" : dr.ready ? `Pi: ${dr.rtt != null ? Math.round(dr.rtt) + " мс" : "є"}` : "керування не активне", lost ? "bad" : dr.ready ? (dr.rtt > 400 ? "warn" : "ok") : "muted"),
     tripped ? item("HOLD: зв'язок втрачався", "bad") : "",
+    st?.starlink ? item("Starlink: " + slBriefText(st.starlink)[0], slBriefText(st.starlink)[1]) : "",
   ].join("");
   const d = o.d && dr.ready;
   $("hudBot").innerHTML = item(lost ? "НЕМАЄ З'ЄДНАННЯ" : !dr.ready ? "НЕ АКТИВНЕ" : d ? "DEADMAN ✓" : "СТОП", lost ? "bad" : d ? "ok" : "muted")
@@ -1157,6 +1161,94 @@ document.querySelector('#tabs [data-tab="drive"]').addEventListener("click", () 
 });
 document.addEventListener("visibilitychange", () => { if (drVisible() && drv.mode === "snap") drSnaps(); });
 
+// ---------- Starlink ----------
+const slVisible = () => !$("tab-starlink").classList.contains("hidden") && !document.hidden;
+const mbps = (b) => b == null ? null : b >= 1e6 ? (b / 1e6).toFixed(1) + " Мбіт/с" : Math.round(b / 1e3) + " кбіт/с";
+const pct = (f, d = 1) => f == null ? null : (f * 100).toFixed(d) + "%";
+const slBriefText = (b) => !b ? null : !b.ok ? [b.error, "bad"]
+  : [`${b.state_text}${b.latency_ms != null ? ` · ${Math.round(b.latency_ms)} мс` : ""} · втрати ${pct(b.drop_rate)}${b.obstructed ? " · ПЕРЕШКОДА" : ""}`,
+     b.state !== "CONNECTED" || b.obstructed ? "bad" : b.drop_rate > 0.02 || b.alerts.length ? "warn" : "ok"];
+async function loadStarlink() {
+  let d; try { d = await api("GET", "/api/starlink"); } catch { return; }
+  const st = d.fresh ? d.status : null;
+  $("slErr").classList.toggle("hidden", !d.error && !!st || !d.enabled && !d.error);
+  $("slErr").textContent = !d.enabled ? "Читання стану Starlink вимкнене (налаштування внизу)." : d.error || (!st ? "Чекаю даних від тарілки…" : "");
+  if (!d.enabled) $("slErr").classList.remove("hidden");
+  const s = st || {};
+  dl($("slLink"), [
+    ["Стан", st ? s.state_text : "немає даних", !st ? "bad" : s.state === "CONNECTED" ? "ok" : "bad"],
+    ["Затримка", s.latency_ms != null ? `${Math.round(s.latency_ms)} мс` : null, s.latency_ms > 150 ? "warn" : ""],
+    ["Втрати пакетів", pct(s.drop_rate), s.drop_rate > 0.05 ? "bad" : s.drop_rate > 0.01 ? "warn" : ""],
+    ["Зараз ↓ / ↑", st ? `${mbps(s.down_bps)} / ${mbps(s.up_bps)}` : null],
+    ["Обрив", s.outage_s != null ? `${s.state_text}, ${s.outage_s} с` : st ? "немає" : null, s.outage_s != null ? "bad" : ""],
+    ["Сигнал над шумом", s.snr_ok == null ? null : s.snr_ok ? "так" : "НІ", s.snr_ok === false ? "bad" : ""],
+  ]);
+  dl($("slObs"), [
+    ["Зараз", st ? (s.obstructed ? "Є ПЕРЕШКОДА" : "чисто") : null, s.obstructed ? "bad" : "ok"],
+    ["Закрито неба", pct(s.fraction_obstructed), s.fraction_obstructed > 0.05 ? "warn" : ""],
+    ["Перешкода триває в серед.", s.obstruction_avg_s ? `${s.obstruction_avg_s.toFixed(1)} с` : null],
+    ["Трапляється раз на", s.obstruction_every_s ? dur(Math.round(s.obstruction_every_s)) : null],
+  ]);
+  dl($("slDish"), [["Модель", s.hardware], ["Прошивка", s.software], ["Працює", s.uptime_s != null ? dur(s.uptime_s) : null],
+    ["GPS", s.gps_sats != null ? `${s.gps_sats} суп.` : null], ["Ethernet", s.eth_mbps ? `${s.eth_mbps} Мбіт/с` : null],
+    ["Дані", d.age_s != null ? `${d.age_s} с тому` : "—", d.fresh ? "" : "bad"]]);
+  $("slAlerts").innerHTML = (s.alerts || []).map((a) => `<div class="alertrow"><b>⚠</b>${esc(a.text)} <span class="muted small">${esc(a.id)}</span></div>`).join("") || `<span class="muted">немає</span>`;
+  $("slEvents").textContent = (d.events || []).slice().reverse().map((e) => `${new Date(e.t * 1000).toLocaleTimeString()}  ${e.text}`).join("\n") || "—";
+  slCharts(d.history || []);
+}
+// два графіки зі спільною віссю часу: затримка (лінія) і втрати (стовпчики); червоні смуги — перешкода
+let slHist = [];
+function slCharts(h) {
+  slHist = h;
+  const now = Date.now() / 1000, t0 = now - 300, L = 40, R = 8;
+  const draw = (svg, H, kind) => {
+    const W = svg.clientWidth || 600, x = (t) => L + (W - L - R) * (t - t0) / 300, T = 6, B = H - 18;
+    let ymax = kind === "lat" ? Math.max(100, ...h.map((p) => p[1] || 0)) : Math.max(0.05, ...h.map((p) => p[2] || 0));
+    ymax = kind === "lat" ? Math.ceil(ymax / 50) * 50 : Math.ceil(ymax * 20) / 20;
+    const y = (v) => B - (B - T) * v / ymax;
+    let g = `<g class="grid">`;
+    for (const v of [0, ymax / 2, ymax]) g += `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}"/><text x="${L - 6}" y="${y(v) + 4}" text-anchor="end">${kind === "lat" ? Math.round(v) : Math.round(v * 100)}</text>`;
+    for (const m of [5, 4, 3, 2, 1, 0]) g += `<text x="${x(now - m * 60)}" y="${H - 4}" text-anchor="middle">${m ? `−${m} хв` : "зараз"}</text>`;
+    g += `</g>`;
+    let o = "";   // перешкоди: суцільні смуги на обох графіках
+    h.forEach((p, i) => { if (p[3]) { const nx = h[i + 1] ? h[i + 1][0] : p[0] + 1; o += `<rect class="obs" x="${x(p[0])}" y="${T}" width="${Math.max(1, x(nx) - x(p[0]))}" height="${B - T}"/>`; } });
+    let m = "";
+    if (kind === "lat") {
+      let path = "", pen = false;
+      h.forEach((p) => { if (p[1] == null || p[0] < t0) { pen = false; return; } path += `${pen ? "L" : "M"}${x(p[0]).toFixed(1)},${y(p[1]).toFixed(1)}`; pen = true; });
+      m = `<path class="lat" d="${path}"/>`;
+    } else h.forEach((p) => { if (p[2] > 0 && p[0] >= t0) m += `<rect class="drop" x="${x(p[0]) - 1}" y="${y(p[2])}" width="2" height="${B - y(p[2])}" rx="1"/>`; });
+    svg.innerHTML = g + o + m + `<line class="cross hidden" y1="${T}" y2="${B}"/>`;
+    svg.onmousemove = (e) => {
+      const r = svg.getBoundingClientRect(), t = t0 + (e.clientX - r.left - L) / (W - L - R) * 300;
+      let best = null; for (const p of h) if (!best || Math.abs(p[0] - t) < Math.abs(best[0] - t)) best = p;
+      if (!best || Math.abs(best[0] - t) > 5) return slTipHide();
+      document.querySelectorAll(".slchart .cross").forEach((c) => { c.classList.remove("hidden"); c.setAttribute("x1", x(best[0])); c.setAttribute("x2", x(best[0])); });
+      const tip = $("slTip"), box = svg.closest(".card").getBoundingClientRect();
+      tip.innerHTML = `${new Date(best[0] * 1000).toLocaleTimeString()}<br>затримка <b>${best[1] != null ? Math.round(best[1]) + " мс" : "—"}</b><br>втрати <b>${pct(best[2])}</b>${best[3] ? `<br><span class="bad">перешкода</span>` : ""}`;
+      tip.classList.remove("hidden");
+      tip.style.left = Math.min(e.clientX - box.left + 12, box.width - 150) + "px"; tip.style.top = (e.clientY - box.top + 12) + "px";
+    };
+    svg.onmouseleave = slTipHide;
+  };
+  draw($("slLat"), 150, "lat"); draw($("slDrop"), 90, "drop");
+  if ($("slTable").closest("details").open) slTable();
+}
+function slTipHide() { $("slTip").classList.add("hidden"); document.querySelectorAll(".slchart .cross").forEach((c) => c.classList.add("hidden")); }
+function slTable() {
+  $("slTable").innerHTML = `<table><tr><th>час</th><th>затримка, мс</th><th>втрати</th><th>перешкода</th></tr>` + slHist.slice().reverse().map((p) =>
+    `<tr><td>${new Date(p[0] * 1000).toLocaleTimeString()}</td><td>${p[1] != null ? Math.round(p[1]) : "—"}</td><td>${pct(p[2])}</td><td>${p[3] ? "так" : ""}</td></tr>`).join("") + `</table>`;
+}
+$("slTable").closest("details").addEventListener("toggle", slTable);
+setInterval(() => { if (slVisible()) loadStarlink(); }, 1000);
+document.querySelector('#tabs [data-tab="starlink"]').addEventListener("click", loadStarlink);
+function slCfgFill() {
+  const c = cfg.starlink;
+  $("slEnabled").checked = c.enabled; $("slAddr").value = c.address; $("slPoll").value = c.poll_s; $("slMav").checked = c.mav_statustext;
+}
+$("slSave").onclick = () => save("slOut", "/api/config/starlink", { enabled: $("slEnabled").checked, address: $("slAddr").value.trim(),
+  poll_s: +$("slPoll").value, mav_statustext: $("slMav").checked }).then(async () => { cfg = await api("GET", "/api/config"); slCfgFill(); loadStarlink(); });
+
 async function loadConfig() {
   cfg = await api("GET", "/api/config");
   const m = cfg.mavlink;
@@ -1166,7 +1258,7 @@ async function loadConfig() {
   $("camList").innerHTML = ""; cfg.cameras.cameras.forEach(camCard);
   showPorts(cfg.cameras.ports);
   $("ckKey").value = cfg.control_key || "";
-  drCfgFill();
+  drCfgFill(); slCfgFill();
   $("alRows").innerHTML = ""; cfg.network.aliases.forEach(alRow); alEmpty();
   loadInterfaces().catch(() => {});
   const t = cfg.tailscale;

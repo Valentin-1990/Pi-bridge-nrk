@@ -77,9 +77,12 @@ CFG=/boot/firmware/config.txt; [ -f "$CFG" ] || CFG=/boot/config.txt
 
 echo "== pi-bridge"
 mkdir -p /opt/pi-bridge /etc/pi-bridge /etc/mavlink-router /etc/mediamtx
-cp -r "$SRC/app" "$SRC/static" "$SRC/requirements.txt" /opt/pi-bridge/
+cp -r "$SRC/app" "$SRC/static" "$SRC/requirements.txt" "$SRC/requirements-starlink.txt" /opt/pi-bridge/
 python3 -m venv /opt/pi-bridge/venv
 /opt/pi-bridge/venv/bin/pip install -q -r /opt/pi-bridge/requirements.txt
+# Starlink (gRPC): лише готові збірки grpcio, бо компіляція на Pi триває годинами; без них решта працює
+/opt/pi-bridge/venv/bin/pip install -q --only-binary=grpcio,protobuf -r /opt/pi-bridge/requirements-starlink.txt \
+  || echo "Увага: модуль gRPC для Starlink не встановився — вкладка Starlink не працюватиме, решта pi-bridge працює"
 sed "s/__PORT__/${PORT}/" "$SRC/deploy/pi-bridge.service" > /etc/systemd/system/pi-bridge.service
 
 # Початкові конфіги зі стандартних налаштувань

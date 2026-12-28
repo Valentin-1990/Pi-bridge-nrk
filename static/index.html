@@ -26,6 +26,7 @@
     <button data-tab="mavlink">MAVLink</button>
     <button data-tab="cameras">Камери</button>
     <button data-tab="audio">Звук</button>
+    <button data-tab="starlink">Starlink</button>
     <button data-tab="bms">BMS</button>
     <button data-tab="net">Мережа</button>
     <button data-tab="vpn">Tailscale</button>
@@ -43,6 +44,7 @@
       <div class="card"><h3>Tailscale</h3><dl id="stVpn"></dl></div>
       <div class="card"><h3>Raspberry Pi</h3><dl id="stSys"></dl></div>
       <div class="card"><h3>Служби</h3><dl id="stSvc"></dl></div>
+      <div class="card hidden" id="stSlCard"><h3>Starlink</h3><dl id="stSl"></dl></div>
       <div class="card hidden" id="stBmsCard"><h3>Батарея (BMS)</h3><dl id="stBms"></dl></div>
     </div>
   </section>
@@ -259,6 +261,38 @@
       <pre class="log small" id="auCmd"></pre>
       <p class="muted">У динаміки відтворюється потік <code>talk</code>: публікувати його може лише цей браузер (через Pi) і,
         якщо дозволено вище, пристрої вашої мережі Tailscale та/або локальної мережі.</p>
+    </div>
+  </section>
+
+  <!-- STARLINK -->
+  <section id="tab-starlink" class="hidden">
+    <div id="slErr" class="banner hidden"></div>
+    <div class="grid">
+      <div class="card"><h3>Зв'язок</h3><dl id="slLink"></dl></div>
+      <div class="card"><h3>Перешкоди</h3><dl id="slObs"></dl></div>
+      <div class="card"><h3>Тарілка</h3><dl id="slDish"></dl></div>
+    </div>
+    <div class="card" id="slAlertsCard"><h3>Попередження тарілки</h3><div id="slAlerts" class="muted">немає</div></div>
+    <div class="card">
+      <h3>Останні 5 хвилин</h3>
+      <div class="slchart"><div class="small muted">Затримка до мережі Starlink, мс</div><svg id="slLat" height="150"></svg></div>
+      <div class="slchart"><div class="small muted">Втрачені пакети, % <span class="sllegend"><i class="obs"></i> перешкода над тарілкою</span></div><svg id="slDrop" height="90"></svg></div>
+      <div id="slTip" class="sltip hidden"></div>
+      <details class="small"><summary class="muted">Таблиця значень</summary><div id="slTable" class="sltable"></div></details>
+    </div>
+    <div class="card"><h3>Журнал Starlink</h3><pre id="slEvents" class="log small">—</pre></div>
+    <div class="card">
+      <h3>Налаштування</h3>
+      <div class="form">
+        <label class="chk"><input type="checkbox" id="slEnabled"> Читати стан тарілки</label>
+        <label>Адреса API тарілки <input id="slAddr" placeholder="192.168.100.1:9200"></label>
+        <label>Опитувати кожні, с <input type="number" min="0.5" max="10" step="0.5" id="slPoll"></label>
+        <label class="chk"><input type="checkbox" id="slMav"> Зміни стану й попередження → повідомлення в QGC</label>
+      </div>
+      <p class="muted small">Pi має бути в мережі роутера Starlink (Starlink Mini з увімкненим роутером, через світч — підходить).
+        У режимі bypass тарілка теж доступна на 192.168.100.1, якщо ваш роутер пропускає туди трафік.</p>
+      <button id="slSave">Зберегти</button>
+      <pre id="slOut" class="log small hidden"></pre>
     </div>
   </section>
 

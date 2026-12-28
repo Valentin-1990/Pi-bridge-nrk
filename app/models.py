@@ -215,6 +215,14 @@ class DriveSettings(BaseModel):
     guard_qgc_timeout_s: float = Field(2.5, ge=1.5, le=30)   # лише QGC: heartbeat 1 раз на секунду
 
 
+class StarlinkSettings(BaseModel):
+    """Стан тарілки Starlink через її локальний gRPC API."""
+    enabled: bool = True
+    address: str = Field("192.168.100.1:9200", pattern=r"^[a-zA-Z0-9.\-]{1,253}:[0-9]{1,5}$")
+    poll_s: float = Field(1.0, ge=0.5, le=10)
+    mav_statustext: bool = True      # зміни стану і попередження тарілки → STATUSTEXT у QGC
+
+
 class BmsSettings(BaseModel):
     """BMS по Bluetooth → BATTERY_STATUS у MAVLink (видно в QGC)."""
     enabled: bool = False
@@ -277,6 +285,7 @@ class Settings(BaseModel):
     audio: AudioSettings = Field(default_factory=AudioSettings)
     bms: BmsSettings = Field(default_factory=BmsSettings)
     drive: DriveSettings = Field(default_factory=DriveSettings)
+    starlink: StarlinkSettings = Field(default_factory=StarlinkSettings)
     password_hash: str = ""
     control_key: str = ""   # ключ для QGC: керування камерами без входу у веб-інтерфейс
     telemetry_port: Optional[int] = 14555

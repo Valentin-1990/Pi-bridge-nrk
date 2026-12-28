@@ -49,8 +49,11 @@ fi
 echo "== Файли програми"
 systemctl stop pi-bridge || true
 rm -rf /opt/pi-bridge/app /opt/pi-bridge/static
-cp -r "$SRC/app" "$SRC/static" "$SRC/requirements.txt" /opt/pi-bridge/
+cp -r "$SRC/app" "$SRC/static" "$SRC/requirements.txt" "$SRC/requirements-starlink.txt" /opt/pi-bridge/
 /opt/pi-bridge/venv/bin/pip install -q --upgrade -r /opt/pi-bridge/requirements.txt
+# Starlink (gRPC): лише готові збірки grpcio, бо компіляція на Pi триває годинами; без них решта працює
+/opt/pi-bridge/venv/bin/pip install -q --only-binary=grpcio,protobuf -r /opt/pi-bridge/requirements-starlink.txt \
+  || echo "Увага: модуль gRPC для Starlink не встановився — вкладка Starlink не працюватиме, решта pi-bridge працює"
 
 echo "== Служби"
 sed "s/__PORT__/${PORT}/" "$SRC/deploy/pi-bridge.service" > "$UNIT"
