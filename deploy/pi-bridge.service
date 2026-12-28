@@ -9,6 +9,10 @@ WorkingDirectory=/opt/pi-bridge
 ExecStart=/opt/pi-bridge/venv/bin/uvicorn app.main:app --host 0.0.0.0 --port __PORT__
 Restart=always
 RestartSec=3
+# службовий watchdog: Pi Bridge щокілька секунд підтверджує, що цикли керування й телеметрії живі;
+# завис на 30 с — systemd перезапускає службу (app/health.py)
+WatchdogSec=30
+NotifyAccess=main
 
 [Install]
 WantedBy=multi-user.target

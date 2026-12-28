@@ -76,6 +76,15 @@ if nmcli -t -f NAME connection show 2>/dev/null | grep -qx pibridge-lan; then
   echo "(порт знову отримає адресу від роутера):  sudo nmcli connection delete pibridge-lan"
   echo "Робіть це не через той самий порт — зв'язок на ньому на мить зникне."
 fi
+# апаратний watchdog Pi: зависло все (ядро, systemd) — чип перезавантажує плату. Pi 4: максимум ~15 с
+WD=/etc/systemd/system.conf.d/90-pi-bridge-watchdog.conf
+WD_NEW="$(printf '[Manager]\nRuntimeWatchdogSec=15s\nRebootWatchdogSec=2min')"
+if [ -e /dev/watchdog ] && [ "$(cat "$WD" 2>/dev/null)" != "$WD_NEW" ]; then
+  install -d /etc/systemd/system.conf.d
+  printf '%s\n' "$WD_NEW" > "$WD"
+  systemctl daemon-reexec
+  echo "Апаратний watchdog увімкнено (15 с)"
+fi
 systemctl daemon-reload
 systemctl enable -q pi-bridge
 systemctl start pi-bridge

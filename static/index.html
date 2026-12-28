@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Pi Bridge</title>
+<link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css">
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
@@ -56,7 +57,7 @@
       <div>
         <div class="row wrap" style="margin-bottom:8px">
           <select id="drCam" style="width:auto" title="Основна камера"></select>
-          <select id="drPipCam" style="width:auto" title="Друга камера: вікно у вікні"></select>
+          <select id="drPipCam" style="width:auto" title="Друге вікно (камера або карта): вікно у вікні"></select>
           <button class="ghost" id="drSwap" title="Поміняти камери місцями">⇄</button>
           <button class="ghost" id="drCorner" title="Перенести вікно в інший кут">↘</button>
           <button class="ghost seg on" id="drSnap">Кадри</button>
@@ -85,6 +86,8 @@
           <select id="drMore" style="width:auto"><option value="">інший режим…</option>
             <option>ACRO</option><option>STEERING</option><option>LOITER</option><option>RTL</option><option>SMART_RTL</option><option>AUTO</option><option>GUIDED</option></select>
         </div>
+        <div class="row"><span class="muted small">Якість відео</span>
+          <select id="drQuality" style="width:auto"><option value="auto">авто (за Starlink)</option><option value="high">висока</option><option value="medium">середня</option><option value="low">низька</option></select></div>
         <div id="drCmdOut" class="small muted"></div>
         <div class="dead" id="drDead">DEADMAN ВІДПУЩЕНО</div>
         <div class="bars">
@@ -186,6 +189,30 @@
     <button class="ghost" id="camAdd">+ Додати камеру</button>
     <button id="camSave">Зберегти і перезапустити MediaMTX</button>
     <pre id="camOut" class="log small hidden"></pre>
+    <div class="card">
+      <h3>Адаптивна якість відео (за станом Starlink)</h3>
+      <p class="muted small">Коли Starlink гіршає (втрати, затримка, перешкода), Pi зменшує відеопотік, щоб картинка не зависала,
+        а керування не стояло в черзі. CSI-камера: бітрейт міняється на льоту. USB-камера: ffmpeg перезапускається (картинка зникає на 1–2 с).
+        IP-камера: Pi перемикається на її другий потік, якщо задати його URL у картці камери (глядачі перепідключаються, 1–3 с).
+        Без даних від Starlink якість не змінюється.</p>
+      <dl id="vaState"></dl>
+      <div class="form" style="margin-top:12px">
+        <label class="chk"><input type="checkbox" id="vaEnabled"> Увімкнути</label>
+        <label>Режим <select id="vaMode"><option value="auto">авто</option><option value="high">завжди висока</option><option value="medium">завжди середня</option><option value="low">завжди низька</option></select></label>
+        <label>Середня якість, % бітрейту <input type="number" min="10" max="90" id="vaMed"></label>
+        <label>Низька якість, % бітрейту <input type="number" min="5" max="90" id="vaLow"></label>
+        <label>Мінімальний бітрейт, кбіт/с <input type="number" min="100" max="5000" id="vaMin"></label>
+        <label>Середня, якщо втрати від, % <input type="number" min="0.1" max="50" step="0.1" id="vaPoorDrop"></label>
+        <label>Низька, якщо втрати від, % <input type="number" min="0.1" max="80" step="0.1" id="vaBadDrop"></label>
+        <label>Середня, якщо затримка від, мс <input type="number" min="30" max="2000" id="vaPoorLat"></label>
+        <label>Низька, якщо затримка від, мс <input type="number" min="30" max="5000" id="vaBadLat"></label>
+        <label>На рівень вище після, с без проблем <input type="number" min="5" max="300" id="vaUp"></label>
+      </div>
+      <p class="muted small">Перешкода над тарілкою — одразу низька якість.</p>
+      <button id="vaSave">Зберегти</button>
+      <pre id="vaOut" class="log small hidden"></pre>
+      <pre id="vaEvents" class="log small">—</pre>
+    </div>
     <div class="card">
       <h3>Ключ керування для QGroundControl</h3>
       <p class="muted">З цим ключем QGroundControl (збірка qgc-custom) перемикає день/ніч і підсвітку камер
@@ -466,6 +493,7 @@
   </section>
 </main>
 </div>
+<script src="/static/vendor/leaflet/leaflet.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

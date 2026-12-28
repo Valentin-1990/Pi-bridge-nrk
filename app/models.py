@@ -87,6 +87,7 @@ class Camera(BaseModel):
     csi_id: int = Field(0, ge=0, le=3)
     device: str = Field("/dev/video0", pattern=DEVICE)
     url: str = ""
+    url_low: str = ""        # другий (слабший) потік IP-камери: на нього Pi перемикається, коли зв'язок поганий
     width: int = Field(1280, ge=160, le=3840)
     height: int = Field(720, ge=120, le=2160)
     fps: int = Field(30, ge=1, le=120)
@@ -94,7 +95,7 @@ class Camera(BaseModel):
     encoder: Literal["libx264", "h264_v4l2m2m"] = "h264_v4l2m2m"
     control: CameraControlSettings = Field(default_factory=CameraControlSettings)
 
-    @field_validator("url")
+    @field_validator("url", "url_low")
     @classmethod
     def _url(cls, v: str) -> str:
         if v and (not v.startswith(("rtsp://", "rtsps://")) or any(c in v for c in "\r\n\"' ")):
@@ -215,6 +216,20 @@ class DriveSettings(BaseModel):
     guard_qgc_timeout_s: float = Field(2.5, ge=1.5, le=30)   # лише QGC: heartbeat 1 раз на секунду
 
 
+class VideoAdaptSettings(BaseModel):
+    """Адаптивна якість відео за станом Starlink (затримка, втрати, перешкоди)."""
+    enabled: bool = False
+    mode: Literal["auto", "high", "medium", "low"] = "auto"   # auto або вибір оператора
+    medium_pct: int = Field(50, ge=10, le=90)     # % від бітрейту камери (CSI/USB)
+    low_pct: int = Field(25, ge=5, le=90)
+    min_kbps: int = Field(300, ge=100, le=5000)
+    poor_drop_pct: float = Field(1.0, ge=0.1, le=50)    # втрати за 10 с → середня якість
+    bad_drop_pct: float = Field(3.0, ge=0.1, le=80)     # → низька
+    poor_latency_ms: int = Field(120, ge=30, le=2000)
+    bad_latency_ms: int = Field(200, ge=30, le=5000)
+    upgrade_after_s: int = Field(20, ge=5, le=300)      # стільки секунд добре — і на рівень вище
+
+
 class StarlinkSettings(BaseModel):
     """Стан тарілки Starlink через її локальний gRPC API."""
     enabled: bool = True
@@ -286,6 +301,7 @@ class Settings(BaseModel):
     bms: BmsSettings = Field(default_factory=BmsSettings)
     drive: DriveSettings = Field(default_factory=DriveSettings)
     starlink: StarlinkSettings = Field(default_factory=StarlinkSettings)
+    video_adapt: VideoAdaptSettings = Field(default_factory=VideoAdaptSettings)
     password_hash: str = ""
     control_key: str = ""   # ключ для QGC: керування камерами без входу у веб-інтерфейс
     telemetry_port: Optional[int] = 14555

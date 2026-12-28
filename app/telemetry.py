@@ -1,8 +1,19 @@
 """Пасивне читання телеметрії з локального виходу mavlink-router.
 Підтримує кілька апаратів (політників) — вони розрізняються за SYSID."""
+import math
 import os
 import threading
 import time
+from collections import deque
+
+TRACK_MAX = 20000      # точок треку на апарат (≈5.5 год при точці щосекунди)
+TRACK_MIN_M = 1.0      # нова точка, коли апарат зрушив на 1 м...
+TRACK_MAX_S = 10.0     # ...або раз на 10 с, навіть якщо стоїть
+
+
+def _dist_m(lat1, lon1, lat2, lon2) -> float:
+    k = math.cos(math.radians((lat1 + lat2) / 2))
+    return math.hypot((lat2 - lat1) * 111_320, (lon2 - lon1) * 111_320 * k)
 
 os.environ.setdefault("MAVLINK20", "1")
 from pymavlink import mavutil  # noqa: E402
@@ -12,9 +23,11 @@ class Telemetry:
     def __init__(self, port: int):
         self.port = port
         self.vehicles: dict[int, dict] = {}
+        self.tracks: dict[int, deque] = {}     # SYSID → [[t, lat, lon], ...]
         self.gcs_seen: dict[int, float] = {}   # SYSID наземної станції (QGC тощо) → час останнього HEARTBEAT
         self._lock = threading.Lock()
         self._conn = None
+        self.last_loop = time.monotonic()   # для службового watchdog
         threading.Thread(target=self._loop, daemon=True, name="telemetry").start()
 
     def snapshot(self) -> list[dict]:
@@ -48,6 +61,14 @@ class Telemetry:
             v = self.vehicles.get(sysid)
             return dict(v) if v else None
 
+    def track(self, sysid: int, since: float = 0.0) -> list:
+        with self._lock:
+            return [p for p in self.tracks.get(sysid, ()) if p[0] > since]
+
+    def clear_track(self, sysid: int):
+        with self._lock:
+            self.tracks.pop(sysid, None)
+
     def gcs_last(self) -> float:
         """Коли востаннє було чути будь-яку наземну станцію (0 — ніколи)."""
         with self._lock:
@@ -73,11 +94,13 @@ class Telemetry:
                 conn = mavutil.mavlink_connection(f"udpin:127.0.0.1:{self.port}", source_system=254)
                 self._conn = conn
                 while True:
+                    self.last_loop = time.monotonic()
                     msg = conn.recv_match(blocking=True, timeout=1)
                     if msg is not None and msg.get_type() != "BAD_DATA":
                         with self._lock:
                             self._handle(msg)
             except Exception:
+                self.last_loop = time.monotonic()
                 time.sleep(2)
 
     def _handle(self, msg):
@@ -106,7 +129,16 @@ class Telemetry:
         elif t == "GPS_RAW_INT":
             v.update(gps_fix=msg.fix_type, gps_sats=msg.satellites_visible)
         elif t == "GLOBAL_POSITION_INT":
-            v.update(lat=msg.lat / 1e7, lon=msg.lon / 1e7, alt_rel_m=round(msg.relative_alt / 1000, 1))
+            lat, lon = msg.lat / 1e7, msg.lon / 1e7
+            v.update(lat=lat, lon=lon, alt_rel_m=round(msg.relative_alt / 1000, 1),
+                     hdg=msg.hdg / 100 if msg.hdg != 65535 else None, pos_t=time.time())
+            if lat or lon:   # 0,0 — позиції ще немає
+                tr = self.tracks.setdefault(sysid, deque(maxlen=TRACK_MAX))
+                now = time.time()
+                if not tr or now - tr[-1][0] >= TRACK_MAX_S or _dist_m(tr[-1][1], tr[-1][2], lat, lon) >= TRACK_MIN_M:
+                    tr.append([round(now, 1), round(lat, 7), round(lon, 7)])
+        elif t == "HOME_POSITION":
+            v.update(home=[msg.latitude / 1e7, msg.longitude / 1e7])
         elif t == "VFR_HUD":
             v.update(groundspeed=round(msg.groundspeed, 1), heading=msg.heading)
         elif t == "COMMAND_ACK":

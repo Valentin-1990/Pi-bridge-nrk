@@ -1,4 +1,5 @@
 import asyncio
+import time
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, Path as ApiPath, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
@@ -7,9 +8,9 @@ from fastapi.staticfiles import StaticFiles
 
 import os
 
-from . import audio, auth, bms, camctl, config, drive, starlink, network, services, tailscale, video, wifi
+from . import audio, auth, bms, camctl, config, drive, health, starlink, videoadapt, network, services, tailscale, video, wifi
 from .generators import MIC_PATH, TALK_PATH
-from .models import (AudioSettings, BmsSettings, CameraControl, CameraSettings, DriveSettings, StarlinkSettings, Login, MavlinkSettings, NetworkSettings, PasswordChange,
+from .models import (AudioSettings, BmsSettings, CameraControl, CameraSettings, DriveSettings, StarlinkSettings, VideoAdaptSettings, Login, MavlinkSettings, NetworkSettings, PasswordChange,
                      TailscaleLogin, TailscaleSettings, WifiAdd, WifiPriority, WifiRadio)
 from .scanner import ScanJob
 from .telemetry import Telemetry
@@ -21,6 +22,11 @@ scan_job = ScanJob()
 bms_worker = bms.BmsWorker(lambda: config.load().bms, telemetry)
 driver = drive.Drive(lambda: config.load().drive, telemetry)
 dish = starlink.Starlink(lambda: config.load().starlink, telemetry)
+adapt = videoadapt.VideoAdapt(config.load, dish)
+pi_health = health.Health(telemetry, {
+    "керування": lambda: time.monotonic() - driver.last_tick,
+    "телеметрія": lambda: time.monotonic() - telemetry.last_loop,
+})
 wifi_mgr = wifi.Wifi(lambda: next((i["name"] for i in network.interfaces() if i["kind"] == "wifi"), None))
 authed = [Depends(auth.require_auth)]
 controller = [Depends(auth.require_auth_or_key)]
@@ -83,7 +89,8 @@ def status():
                      | {"peers_online": sum(p["online"] for p in ts.get("peers", [])),
                         "gcs_paths": [p for p in ts.get("peers", []) if p["active"]]},
         "network": _network_status(s, ts),
-        "system": services.system_info(),
+        "system": pi_health.info or services.system_info(),
+        "health": pi_health.snapshot(),
         "default_password": not s.password_hash,
         "bms": bms_worker.snapshot() | {"scan": None} if s.bms.enabled else None,
         "drive": driver.snapshot() if s.drive.enabled or s.drive.guard_enabled else None,
@@ -107,7 +114,7 @@ def get_config():
     s = config.load()
     return {"mavlink": s.mavlink.model_dump(), "cameras": s.cameras.model_dump(),
             "tailscale": s.tailscale.model_dump(), "network": s.network.model_dump(), "audio": s.audio.model_dump(),
-            "bms": s.bms.model_dump(), "drive": s.drive.model_dump(), "starlink": s.starlink.model_dump(), "control_key": s.control_key}
+            "bms": s.bms.model_dump(), "drive": s.drive.model_dump(), "starlink": s.starlink.model_dump(), "video_adapt": s.video_adapt.model_dump(), "control_key": s.control_key}
 
 
 @app.post("/api/control-key", dependencies=authed)
@@ -146,8 +153,12 @@ def put_cameras(body: CameraSettings):
     if conflicts:
         raise HTTPException(422, "Порти відеосервера зайняті:\n" + "\n".join(conflicts)
                             + "\nОберіть інші порти в розділі «Порти відеосервера».")
+    if any(c.url_low and "ПАРОЛЬ" in c.url_low for c in body.cameras):
+        raise HTTPException(422, "Замініть ПАРОЛЬ у URL другого потоку на справжній пароль камери")
     s = config.load(); s.cameras = body; config.save(s)
-    return _result(*services.apply("mediamtx", s))
+    res = _result(*services.apply("mediamtx", s))
+    adapt.reapply()   # MediaMTX перечитав файл: знижену якість (якщо зараз вона знижена) треба застосувати знову
+    return res
 
 
 # ---------------- відео: стан і кадри для перегляду ----------------
@@ -300,7 +311,12 @@ async def audio_talk(ws: WebSocket):
 # ---------------- керування НРК з браузера + сторож зв'язку ----------------
 @app.get("/api/drive", dependencies=authed)
 def drive_state():
-    return driver.snapshot() | {"starlink": dish.brief()}
+    return driver.snapshot() | {"starlink": dish.brief(), "video": _video_brief()}
+
+
+def _video_brief():
+    a = adapt.snapshot()
+    return {k: a[k] for k in ("enabled", "mode", "level", "level_text", "reason")}
 
 
 @app.put("/api/config/drive", dependencies=authed)
@@ -308,6 +324,26 @@ def put_drive(body: DriveSettings):
     s = config.load(); s.drive = body; config.save(s)
     driver.reload()
     return {"ok": True, "output": "Збережено."}
+
+
+@app.get("/api/drive/track", dependencies=authed)
+def drive_track(since: float = 0.0):
+    """Позиція апарата і трек для карти; since — лише точки після цього часу (оновлення без повторного завантаження)."""
+    sysid = driver.target()
+    v = telemetry.vehicle(sysid) if sysid else None
+    if not v:
+        return {"sysid": None, "pos": None, "home": None, "points": []}
+    pos = {"lat": v["lat"], "lon": v["lon"], "hdg": v.get("hdg") if v.get("hdg") is not None else v.get("heading"),
+           "speed": v.get("groundspeed"), "age_s": round(time.time() - v["pos_t"], 1)} if v.get("pos_t") else None
+    return {"sysid": sysid, "pos": pos, "home": v.get("home"), "points": telemetry.track(sysid, since)}
+
+
+@app.post("/api/drive/track/clear", dependencies=authed)
+def drive_track_clear():
+    sysid = driver.target()
+    if sysid:
+        telemetry.clear_track(sysid)
+    return {"ok": True}
 
 
 @app.post("/api/drive/command", dependencies=authed)
@@ -353,7 +389,7 @@ async def drive_ws(ws: WebSocket):
             now = asyncio.get_running_loop().time()
             if now - last >= 0.2:
                 last = now
-                await ws.send_json({"st": driver.snapshot() | {"starlink": dish.brief()}, "ts": m.get("ts")})
+                await ws.send_json({"st": driver.snapshot() | {"starlink": dish.brief(), "video": _video_brief()}, "ts": m.get("ts")})
     except (WebSocketDisconnect, ConnectionError, ValueError, KeyError, TypeError):
         pass
     finally:
@@ -362,6 +398,34 @@ async def drive_ws(ws: WebSocket):
             await ws.close()
         except Exception:
             pass
+
+
+# ---------------- адаптивна якість відео ----------------
+@app.get("/api/video/adapt", dependencies=authed)
+def video_adapt_state():
+    return adapt.snapshot()
+
+
+@app.put("/api/config/video_adapt", dependencies=authed)
+def put_video_adapt(body: VideoAdaptSettings):
+    if body.low_pct > body.medium_pct:
+        raise HTTPException(422, "Низька якість не може бути більшою за середню")
+    if body.bad_drop_pct < body.poor_drop_pct or body.bad_latency_ms < body.poor_latency_ms:
+        raise HTTPException(422, "Пороги «погано» мають бути не меншими за пороги «посередньо»")
+    s = config.load(); s.video_adapt = body; config.save(s)
+    adapt.reapply()
+    return {"ok": True, "output": "Збережено."}
+
+
+@app.post("/api/video/adapt/mode", dependencies=authed)
+def video_adapt_mode(body: dict):
+    """Швидкий вибір оператора з вкладки «Керування»: auto / high / medium / low."""
+    mode = body.get("mode")
+    if mode not in ("auto", "high", "medium", "low"):
+        raise HTTPException(422, "Невідомий режим")
+    s = config.load(); s.video_adapt = s.video_adapt.model_copy(update={"mode": mode, "enabled": True}); config.save(s)
+    adapt.reapply()
+    return _video_brief()
 
 
 # ---------------- Starlink ----------------

@@ -93,6 +93,12 @@ async function refresh() {
     ["Навантаження", s.load?.toFixed(2)], ["Пам'ять", s.mem_used_pct != null ? `${s.mem_used_pct}%` : null],
     ["Аптайм", dur(s.uptime_s)],
     ["Живлення", s.undervoltage_now ? "НЕДОНАПРУГА" : s.undervoltage_seen ? "була недонапруга" : (s.undervoltage_now === false ? "норма" : null), s.undervoltage_now ? "bad" : s.undervoltage_seen ? "warn" : "ok"],
+    ["Частота CPU", s.throttled_now ? "ЗНИЖЕНА" : s.throttled_now === false ? "повна" : null, s.throttled_now ? "bad" : ""],
+    ["SD-карта", s.disk_free_mb != null ? `вільно ${(s.disk_free_mb / 1024).toFixed(1)} ГБ (${s.disk_used_pct}% зайнято)` : null, s.disk_free_mb < 1024 ? "bad" : s.disk_used_pct > 85 ? "warn" : ""],
+    ["Watchdog", st.health ? [st.health.watchdog.hardware_s ? `апаратний ${st.health.watchdog.hardware_s}` : "апаратний вимкнено",
+      st.health.watchdog.service ? "службовий увімк." : "службовий вимкнено"].join(" · ") : null,
+      st.health && st.health.watchdog.hardware_s && st.health.watchdog.service ? "ok" : "warn"],
+    ...(st.health?.problems || []).map((p) => ["⚠", p, "bad"]),
   ]);
   dl($("stSvc"), Object.entries(st.services).map(([k, x]) => [k, x, x === "active" ? "ok" : x === "dry-run" ? "warn" : "bad"]));
   $("stBmsCard").classList.toggle("hidden", !st.bms);
@@ -224,6 +230,7 @@ function camCard(c = { name: "cam" + ($("camList").children.length + 1), enabled
     <label data-show="usb">Кодер<select data-k="encoder"><option value="h264_v4l2m2m">апаратний (h264_v4l2m2m)</option><option value="libx264">програмний (libx264)</option></select></label>
     <label data-show="rtsp">Шаблон виробника<select class="tpl"><option value="">— обрати —</option>${rtspTemplates(c.hint_ip || (c.url.match(/\/\/(?:[^@\/]*@)?([^:\/]+)/) || [])[1] || "IP", c.hint_port || "554")}</select></label>
     <label data-show="rtsp">RTSP URL<input data-k="url" value="${esc(c.url)}" placeholder="rtsp://user:pass@192.168.144.101:554/stream"></label>
+    <label data-show="rtsp">RTSP URL другого (слабшого) потоку — для поганого зв'язку, необов'язково<input data-k="url_low" value="${esc(c.url_low || "")}" placeholder="напр. …/Streaming/Channels/102 або subtype=1"></label>
     <label data-show="csi usb">Ширина<input data-k="width" type="number" value="${c.width}"></label>
     <label data-show="csi usb">Висота<input data-k="height" type="number" value="${c.height}"></label>
     <label data-show="csi usb">FPS<input data-k="fps" type="number" value="${c.fps}"></label>
@@ -1026,9 +1033,11 @@ function drRender() {
     ["Сторож зв'язку", !g.enabled ? "вимкнено" : tripped ? "HOLD через втрату зв'язку" : `${src}${g.link_age_s != null ? ` · ${g.link_age_s} с` : ""} / ${g.timeout_s} с`,
       !g.enabled ? "warn" : tripped ? "bad" : "ok"],
     ["Starlink", ...(slBriefText(st.starlink) || ["—", "muted"])],
+    ["Відео", st.video?.enabled ? `${st.video.level_text}${st.video.mode === "auto" ? " (авто)" : ""}` : "звичайна якість", st.video?.level === "low" ? "bad" : st.video?.level === "medium" ? "warn" : ""],
     ["Pi надсилає", st.output.active ? `кермо ${st.output.steer} · газ ${st.output.throttle}` : "нічого", st.output.active ? "" : "muted"],
   ]);
   document.querySelectorAll("#drModes [data-mode]").forEach((b) => b.classList.toggle("on", v?.mode === b.dataset.mode));
+  if (st.video && document.activeElement !== $("drQuality")) $("drQuality").value = st.video.enabled ? st.video.mode : "high";
   $("drOff").classList.toggle("hidden", !!st.enabled);
   $("drEvents").textContent = (st.events || []).slice().reverse().map((e) => `${new Date(e.t * 1000).toLocaleTimeString()}  ${e.text}`).join("\n") || "—";
 }
@@ -1036,6 +1045,59 @@ setInterval(async () => {   // поки керування не активне, 
   if (!drVisible() || dr.ready) return;
   try { dr.st = await api("GET", "/api/drive"); drRender(); } catch {}
 }, 1000);
+
+// карта: позиція НРК, трек, точка «додому»; показується як ще одна «камера» (основне вікно або вікно у вікні)
+const MAP = "__map__";
+const mp = { map: null, el: null, track: null, casing: null, marker: null, home: null, last: 0, follow: true, fitted: false, sysid: null, timer: null };
+function mapInit() {
+  if (mp.map || !window.L) return;
+  mp.el = document.createElement("div"); mp.el.className = "drmap";
+  mp.map = L.map(mp.el, { zoomControl: false, attributionControl: true }).setView([49.0, 31.0], 6);
+  const osm = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OpenStreetMap" });
+  const sat = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", { maxZoom: 19, attribution: "Esri World Imagery" });
+  (localStorage.getItem("pibridge.maplayer") === "sat" ? sat : osm).addTo(mp.map);
+  L.control.layers({ "Карта": osm, "Супутник": sat }, null, { position: "topright" }).addTo(mp.map);
+  mp.map.on("baselayerchange", (e) => localStorage.setItem("pibridge.maplayer", e.layer === sat ? "sat" : "osm"));
+  L.control.zoom({ position: "topright" }).addTo(mp.map);
+  const Btns = L.Control.extend({ options: { position: "topright" }, onAdd() {
+    const d = L.DomUtil.create("div", "leaflet-bar mapbtns");
+    d.innerHTML = `<a href="#" class="mfollow on" title="Тримати НРК у центрі">⌖</a><a href="#" class="mclear" title="Очистити трек">⌫</a>`;
+    L.DomEvent.disableClickPropagation(d);
+    d.querySelector(".mfollow").onclick = (e) => { e.preventDefault(); mapFollow(!mp.follow); };
+    d.querySelector(".mclear").onclick = async (e) => { e.preventDefault(); if (!confirm("Очистити трек НРК?")) return;
+      await api("POST", "/api/drive/track/clear").catch(() => {}); mp.track.setLatLngs([]); mp.casing.setLatLngs([]); mp.last = 0; };
+    return d; } });
+  new Btns().addTo(mp.map);
+  mp.casing = L.polyline([], { color: "#fff", weight: 6, opacity: .7, interactive: false }).addTo(mp.map);
+  mp.track = L.polyline([], { color: "#3b82f6", weight: 3, interactive: false }).addTo(mp.map);
+  mp.map.on("dragstart", () => mapFollow(false));
+}
+function mapFollow(on) { mp.follow = on; mp.el?.querySelector(".mfollow")?.classList.toggle("on", on); if (on && mp.marker) mp.map.panTo(mp.marker.getLatLng()); }
+const arrowIcon = (hdg) => L.divIcon({ className: "nrkicon", iconSize: [30, 30], iconAnchor: [15, 15],
+  html: `<svg viewBox="0 0 30 30" style="transform:rotate(${hdg || 0}deg)"><path d="M15 2 L25 26 L15 20 L5 26 Z" fill="#3b82f6" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg>` });
+const mapShown = () => drVisible() && mp.el && mp.el.isConnected && !mp.el.closest(".hidden");
+async function mapPoll() {
+  if (!mapShown()) return;
+  let d; try { d = await api("GET", `/api/drive/track?since=${mp.last}`); } catch { return; }
+  if (d.sysid !== mp.sysid) { mp.sysid = d.sysid; mp.track.setLatLngs([]); mp.casing.setLatLngs([]); mp.fitted = false; if (mp.last) { mp.last = 0; return mapPoll(); } }
+  for (const p of d.points) { mp.track.addLatLng([p[1], p[2]]); mp.casing.addLatLng([p[1], p[2]]); mp.last = Math.max(mp.last, p[0]); }
+  if (d.home) { if (!mp.home) mp.home = L.marker(d.home, { icon: L.divIcon({ className: "homeicon", html: "H", iconSize: [22, 22] }), title: "Додому" }).addTo(mp.map); else mp.home.setLatLng(d.home); }
+  const msg = mp.el.querySelector(".mapmsg") || mp.el.appendChild(Object.assign(document.createElement("div"), { className: "mapmsg" }));
+  msg.textContent = !d.sysid ? "Політник не на зв'язку" : !d.pos ? "Немає позиції від GPS" : d.pos.age_s > 5 ? `Позиція застаріла: ${d.pos.age_s} с` : "";
+  msg.classList.toggle("hidden", !msg.textContent);
+  if (!d.pos) return;
+  const ll = [d.pos.lat, d.pos.lon];
+  if (!mp.marker) mp.marker = L.marker(ll, { icon: arrowIcon(d.pos.hdg), zIndexOffset: 1000 }).addTo(mp.map);
+  else { mp.marker.setLatLng(ll); mp.marker.setIcon(arrowIcon(d.pos.hdg)); }
+  if (!mp.fitted) { mp.fitted = true; mp.map.setView(ll, 18); }
+  else if (mp.follow) mp.map.panTo(ll, { animate: false });
+}
+setInterval(mapPoll, 1000);
+function mapMount(box) {   // перенести карту в це вікно
+  mapInit(); if (!mp.map) { box.querySelector(".pmsg").textContent = "Карта не завантажилась"; return; }
+  box.insertBefore(mp.el, box.querySelector(".pipclick"));
+  setTimeout(() => mp.map.invalidateSize(), 50); mapPoll();
+}
 
 // відео: основна камера + друга «вікно у вікні», повноекранний режим з панеллю стану поверх відео
 const drv = { mode: localStorage.getItem("pibridge.drmode") || "snap", corner: +(localStorage.getItem("pibridge.drcorner") || 3), snapOn: false, shown: {} };
@@ -1049,8 +1111,14 @@ function drCams() {
     sel.innerHTML = extra + (opt || (extra ? "" : `<option value="">камер немає</option>`));
     sel.value = cams.some((c) => c.name === cur) ? cur : extra ? "" : (cams[0]?.name || "");
   };
-  fill($("drCam"), "pibridge.drcam", "");
-  fill($("drPipCam"), "pibridge.drpip", `<option value="">без другої камери</option>`);
+  const mapOpt = `<option value="${MAP}">🗺 Карта</option>`;
+  const fill2 = (sel, key, extra) => {
+    const cur = sel.value || localStorage.getItem(key) || "";
+    sel.innerHTML = extra + opt + mapOpt;
+    sel.value = cur === MAP || cams.some((c) => c.name === cur) ? cur : extra ? "" : (cams[0]?.name || MAP);
+  };
+  fill2($("drCam"), "pibridge.drcam", "");
+  fill2($("drPipCam"), "pibridge.drpip", `<option value="">без другого вікна</option>`);
 }
 function drSlot(box, name) {   // показати камеру name у вікні box (кадри або WebRTC)
   const key = box.id, want = name ? `${drv.mode}:${name}` : "";
@@ -1058,9 +1126,11 @@ function drSlot(box, name) {   // показати камеру name у вікн
   if (drv.shown[key] === want) return;
   drv.shown[key] = want;
   box.querySelector("iframe")?.remove();
+  if (mp.el && mp.el.parentNode === box) mp.el.remove();
   const img = box.querySelector(".snap"), msg = box.querySelector(".pmsg");
   img.classList.add("hidden"); msg.textContent = name ? "" : "Камер не додано";
-  if (name && drv.mode === "live") {
+  if (name === MAP) mapMount(box);
+  else if (name && drv.mode === "live") {
     const f = document.createElement("iframe"), wport = location.protocol === "https:" ? 8443 : cfg?.cameras.ports.webrtc || 8889;
     f.src = `${location.protocol}//${location.hostname}:${wport}/${encodeURIComponent(name)}/`; f.allow = "autoplay";
     box.insertBefore(f, box.querySelector(".pipclick"));
@@ -1080,7 +1150,7 @@ async function drSnaps() {
     while (drVisible() && drv.mode === "snap") {
       for (const box of [$("drMain"), $("drPip")]) {
         const name = drv.shown[box.id]?.split(":").slice(1).join(":");
-        if (!name || box.classList.contains("hidden")) continue;
+        if (!name || name === MAP || box.classList.contains("hidden")) continue;
         const img = box.querySelector(".snap"), msg = box.querySelector(".pmsg");
         try {
           const r = await fetch(`/api/cameras/${encodeURIComponent(name)}/snapshot`, { credentials: "same-origin" });
@@ -1133,6 +1203,7 @@ function drHud() {   // панель стану поверх відео (вид�
     item(lost ? "Pi: немає зв'язку" : dr.ready ? `Pi: ${dr.rtt != null ? Math.round(dr.rtt) + " мс" : "є"}` : "керування не активне", lost ? "bad" : dr.ready ? (dr.rtt > 400 ? "warn" : "ok") : "muted"),
     tripped ? item("HOLD: зв'язок втрачався", "bad") : "",
     st?.starlink ? item("Starlink: " + slBriefText(st.starlink)[0], slBriefText(st.starlink)[1]) : "",
+    st?.video?.enabled && st.video.level !== "high" ? item("відео: " + st.video.level_text, st.video.level === "low" ? "bad" : "warn") : "",
   ].join("");
   const d = o.d && dr.ready;
   $("hudBot").innerHTML = item(lost ? "НЕМАЄ З'ЄДНАННЯ" : !dr.ready ? "НЕ АКТИВНЕ" : d ? "DEADMAN ✓" : "СТОП", lost ? "bad" : d ? "ok" : "muted")
@@ -1249,6 +1320,33 @@ function slCfgFill() {
 $("slSave").onclick = () => save("slOut", "/api/config/starlink", { enabled: $("slEnabled").checked, address: $("slAddr").value.trim(),
   poll_s: +$("slPoll").value, mav_statustext: $("slMav").checked }).then(async () => { cfg = await api("GET", "/api/config"); slCfgFill(); loadStarlink(); });
 
+// ---------- адаптивна якість відео ----------
+const vaLevel = { high: "висока", medium: "середня", low: "низька" };
+async function loadAdapt() {
+  let d; try { d = await api("GET", "/api/video/adapt"); } catch { return; }
+  dl($("vaState"), [
+    ["Зараз", d.enabled ? `${d.level_text}${d.mode === "auto" ? " (авто)" : " (вибрав оператор)"}` : "вимкнено", !d.enabled ? "muted" : d.level === "high" ? "ok" : d.level === "medium" ? "warn" : "bad"],
+    ["Чому", d.reason],
+    ...Object.entries(d.cameras || {}).map(([n, c]) => [n, c.ok === false ? `помилка: ${c.error}` : c.what, c.ok === false ? "bad" : c.ok === null ? "muted" : ""]),
+  ]);
+  $("vaEvents").textContent = (d.events || []).slice().reverse().map((e) => `${new Date(e.t * 1000).toLocaleTimeString()}  ${e.text}`).join("\n") || "—";
+}
+function vaFill() {
+  const a = cfg.video_adapt;
+  $("vaEnabled").checked = a.enabled; $("vaMode").value = a.mode; $("vaMed").value = a.medium_pct; $("vaLow").value = a.low_pct; $("vaMin").value = a.min_kbps;
+  $("vaPoorDrop").value = a.poor_drop_pct; $("vaBadDrop").value = a.bad_drop_pct; $("vaPoorLat").value = a.poor_latency_ms; $("vaBadLat").value = a.bad_latency_ms; $("vaUp").value = a.upgrade_after_s;
+}
+$("vaSave").onclick = () => save("vaOut", "/api/config/video_adapt", {
+  enabled: $("vaEnabled").checked, mode: $("vaMode").value, medium_pct: +$("vaMed").value, low_pct: +$("vaLow").value, min_kbps: +$("vaMin").value,
+  poor_drop_pct: +$("vaPoorDrop").value, bad_drop_pct: +$("vaBadDrop").value, poor_latency_ms: +$("vaPoorLat").value, bad_latency_ms: +$("vaBadLat").value,
+  upgrade_after_s: +$("vaUp").value }).then(async () => { cfg = await api("GET", "/api/config"); vaFill(); loadAdapt(); });
+setInterval(() => { if (!$("tab-cameras").classList.contains("hidden") && !document.hidden) loadAdapt(); }, 2000);
+document.querySelector('#tabs [data-tab="cameras"]').addEventListener("click", loadAdapt);
+$("drQuality").onchange = async () => {
+  try { const r = await api("POST", "/api/video/adapt/mode", { mode: $("drQuality").value }); cfg.video_adapt.mode = r.mode; cfg.video_adapt.enabled = true; }
+  catch (e) { $("drCmdOut").className = "small bad"; $("drCmdOut").textContent = e.message; }
+};
+
 async function loadConfig() {
   cfg = await api("GET", "/api/config");
   const m = cfg.mavlink;
@@ -1258,7 +1356,7 @@ async function loadConfig() {
   $("camList").innerHTML = ""; cfg.cameras.cameras.forEach(camCard);
   showPorts(cfg.cameras.ports);
   $("ckKey").value = cfg.control_key || "";
-  drCfgFill(); slCfgFill();
+  drCfgFill(); slCfgFill(); vaFill();
   $("alRows").innerHTML = ""; cfg.network.aliases.forEach(alRow); alEmpty();
   loadInterfaces().catch(() => {});
   const t = cfg.tailscale;

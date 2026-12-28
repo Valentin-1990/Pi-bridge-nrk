@@ -59,6 +59,7 @@ class Drive:
         self._out = (0, 0, False)          # що Pi шле зараз: y, z, чи шле взагалі
         self._trips: dict[int, dict] = {}  # SYSID → спрацювання сторожа під час поточної втрати зв'язку
         self.events: list[dict] = []
+        self.last_tick = time.monotonic()   # для службового watchdog
         threading.Thread(target=self._loop, daemon=True, name="drive").start()
 
     def _settings(self):
@@ -176,6 +177,7 @@ class Drive:
         period = 1.0 / RATE_HZ
         nxt = time.monotonic()
         while True:
+            self.last_tick = time.monotonic()
             try:
                 self._tick()
             except Exception as e:  # цикл не повинен падати ні за яких умов

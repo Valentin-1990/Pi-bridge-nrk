@@ -38,6 +38,16 @@ def _q(v: str) -> str:
     return json.dumps(v, ensure_ascii=False)
 
 
+def usb_cmd(c: Camera, kbps: int) -> str:
+    """ffmpeg для USB-камери (бітрейт окремо: його міняє адаптивна якість відео)."""
+    enc = (f"-c:v h264_v4l2m2m -b:v {kbps}k"
+           if c.encoder == "h264_v4l2m2m"
+           else f"-c:v libx264 -preset ultrafast -tune zerolatency -b:v {kbps}k")
+    return (f"ffmpeg -nostdin -f v4l2 -framerate {c.fps} -video_size {c.width}x{c.height} "
+            f"-i {c.device} -pix_fmt yuv420p {enc} -g {c.fps} -bf 0 "
+            f"-f rtsp -rtsp_transport tcp rtsp://localhost:$RTSP_PORT/$MTX_PATH")
+
+
 def _camera_path(c: Camera) -> list[str]:
     lines = [f"  {c.name}:"]
     if c.type == "csi":
@@ -51,13 +61,7 @@ def _camera_path(c: Camera) -> list[str]:
             f"    rpiCameraIDRPeriod: {c.fps}",
         ]
     elif c.type == "usb":
-        enc = (f"-c:v h264_v4l2m2m -b:v {c.bitrate_kbps}k"
-               if c.encoder == "h264_v4l2m2m"
-               else f"-c:v libx264 -preset ultrafast -tune zerolatency -b:v {c.bitrate_kbps}k")
-        cmd = (f"ffmpeg -nostdin -f v4l2 -framerate {c.fps} -video_size {c.width}x{c.height} "
-               f"-i {c.device} -pix_fmt yuv420p {enc} -g {c.fps} -bf 0 "
-               f"-f rtsp -rtsp_transport tcp rtsp://localhost:$RTSP_PORT/$MTX_PATH")
-        lines += [f"    runOnInit: {_q(cmd)}", "    runOnInitRestart: yes"]
+        lines += [f"    runOnInit: {_q(usb_cmd(c, c.bitrate_kbps))}", "    runOnInitRestart: yes"]
     else:  # rtsp (IP-камера)
         # Камера в локальній мережі: тягнемо потік постійно — НС підключається миттєво,
         # а стан «є відео / немає» у веб-інтерфейсі відповідає дійсності.
